@@ -53,6 +53,13 @@ def _looks_like_model_dir(path: Path) -> bool:
     return path.is_dir() and all((path / name).is_file() for name in REQUIRED_MODEL_FILES)
 
 
+def _models_base() -> Path:
+    """本地 ASR 模型库根（A1）：跟随 XIANGHUA_HOME，未设置回落仓库布局。"""
+    home = (os.environ.get("XIANGHUA_HOME") or "").strip()
+    root = Path(home).expanduser() if home else REPO_ROOT
+    return root / ".guangpu_webui" / "models" / "models"
+
+
 def _candidate_directories(model_name: str) -> list[Path]:
     """把各种可能的缓存目录名都列出来。"""
     repo = KNOWN_MODEL_REPOS.get(model_name, model_name)
@@ -63,7 +70,7 @@ def _candidate_directories(model_name: str) -> list[Path]:
         stems.add(name.replace("/", "--").replace("_", "-"))
 
     bases = [
-        REPO_ROOT / ".guangpu_webui" / "models" / "models",
+        _models_base(),
         Path.home() / ".cache" / "modelscope" / "hub" / "models",
         Path.home() / ".cache" / "huggingface" / "hub",
     ]

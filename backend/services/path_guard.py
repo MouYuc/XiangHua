@@ -17,7 +17,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from backend.infra.paths import REPO_ROOT
+from backend.infra.paths import DATA_HOME, REPO_ROOT
 
 
 class PathConfinementError(ValueError):
@@ -25,7 +25,15 @@ class PathConfinementError(ValueError):
 
 
 def allowed_roots() -> list[Path]:
+    """允许范围：程序根 + 数据根（XIANGHUA_HOME）+ 操作员显式追加。
+
+    仓库/开发形态两者相同；安装形态引擎树、custom_data、输出都在数据根下。
+    """
     roots = [REPO_ROOT.resolve()]
+    for base in (DATA_HOME,):
+        resolved = base.resolve()
+        if resolved not in roots:
+            roots.append(resolved)
     extra = os.environ.get("XIANGHUA_ALLOWED_PATH_ROOTS", "")
     for item in extra.replace(";", os.pathsep).split(os.pathsep):
         item = item.strip().strip('"')

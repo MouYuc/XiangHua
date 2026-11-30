@@ -18,12 +18,16 @@ import time
 from pathlib import Path
 from typing import Any
 
-from backend.infra.paths import CONFIG_DIR, REPO_ROOT
+from backend.infra.paths import (  # noqa: F401 - REPO_ROOT 经 timbre 门面再导出（历史契约）
+    CONFIG_DIR,
+    OUTPUT_DIR,
+    REPO_ROOT,
+)
 from backend.services import core
 
 TIMBRE_DIR = CONFIG_DIR / "timbre"
 PROFILE_CACHE_DIR = TIMBRE_DIR / "matching_sets"
-OUTPUT_ROOT = REPO_ROOT / "output" / "vc" / "webui"
+OUTPUT_ROOT = OUTPUT_DIR / "vc" / "webui"
 
 AUDIO_SUFFIXES = {".wav", ".flac", ".mp3", ".m4a", ".ogg"}
 

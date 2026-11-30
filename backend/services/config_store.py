@@ -37,12 +37,54 @@ def default_config() -> dict[str, Any]:
     def path(*parts: str) -> str:
         return str(Path(root, *parts))
 
+    def _model_path(env_name: str, default_parts: tuple[str, ...], fallback_parts: tuple[str, ...]) -> str:
+        """模型权重默认值：**显式 env 永远优先且不被静默改写**。
+
+        env 指向的文件不存在时保留原值并告警——引擎是在自身 cwd（引擎根）下加载
+        权重的（`backend/engine/tts.py:backend_cwd`），相对路径在这里按后端 cwd
+        判定本就不可靠；静默换成官方底模会让用户以为在用自己的模型，且一旦
+        `save_config` 把合并结果写盘就再也回不去了。只有**未显式设置**的默认路径
+        缺失（全新数据根）才回落官方底模——零样本开箱可用。
+        """
+        explicit = os.environ.get(env_name)
+        if explicit:
+            if not Path(explicit).expanduser().is_file():
+                logger.warning(
+                    "%s 指向的文件不存在（%s），按原值保留；如需回落官方底模请手动清空该设置。",
+                    env_name,
+                    explicit,
+                )
+            return explicit
+        default = path(*default_parts)
+        if Path(default).expanduser().is_file():
+            return default
+        return path(*fallback_parts)
+
+    gpt_model = _model_path(
+        "GPT_MODEL",
+        ("GPT_weights_v2Pro", "guangpu07-e14.ckpt"),
+        ("GPT_SoVITS", "pretrained_models", "s1v3.ckpt"),
+    )
+    sovits_model = _model_path(
+        "SOVITS_MODEL",
+        ("SoVITS_weights_v2Pro", "guangpu07_e12_s396.pth"),
+        ("GPT_SoVITS", "pretrained_models", "v2Pro", "s2Gv2Pro.pth"),
+    )
+    # O2（2026-11-30）：回落参考音必须校验存在性。全新安装的数据根没有用户的
+    # 切片（引擎托管仓不含用户数据），回落文件必然缺失，首次合成必然
+    # ValueError——置空 ref_audio/ref_text，前端走「未设置声音」引导态。
+    # 显式 REF_AUDIO 与模型两项同规则：原值保留、不做存在性改写。
+    ref_audio = os.environ.get("REF_AUDIO") or path("custom_data", "sliced", "训练.wav_0000191040_0000343680.wav")
+    ref_text = os.environ.get("REF_TEXT", "这条路走到头，左转就到了。")
+    if not os.environ.get("REF_AUDIO") and not Path(ref_audio).expanduser().is_file():
+        ref_audio = ""
+        ref_text = ""
     return {
         "gpt_sovits_root": root,
-        "gpt_model": os.environ.get("GPT_MODEL", path("GPT_weights_v2Pro", "guangpu07-e14.ckpt")),
-        "sovits_model": os.environ.get("SOVITS_MODEL", path("SoVITS_weights_v2Pro", "guangpu07_e12_s396.pth")),
-        "ref_audio": os.environ.get("REF_AUDIO", path("custom_data", "sliced", "训练.wav_0000191040_0000343680.wav")),
-        "ref_text": os.environ.get("REF_TEXT", "这条路走到头，左转就到了。"),
+        "gpt_model": gpt_model,
+        "sovits_model": sovits_model,
+        "ref_audio": ref_audio,
+        "ref_text": ref_text,
         "text_lang": "zh",
         "prompt_lang": "zh",
         "top_k": int(os.environ.get("TOP_K", "30")),

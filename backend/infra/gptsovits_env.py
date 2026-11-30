@@ -3,6 +3,8 @@
 import os
 from pathlib import Path
 
+from backend.infra.paths import DATA_HOME
+
 _GPT_MODEL_DIRS = (
     "GPT_weights_v2Pro",
     "GPT_weights_v2ProPlus",
@@ -23,15 +25,28 @@ _AUDIO_SUFFIXES = {".wav", ".mp3", ".m4a", ".flac", ".ogg"}
 
 
 def scan_gpt_sovits_roots(project_root):
-    """扫描项目根目录的直接子目录，返回可用 GPT-SoVITS 环境。"""
-    root = Path(project_root).expanduser()
-    if not root.is_dir():
-        return []
+    """扫描可用 GPT-SoVITS 环境：项目根与数据根（XIANGHUA_HOME）的直接子目录。
+
+    仓库/开发形态两者相同；安装形态引擎装在数据根下，两者都扫才能发现。
+    """
+    roots: list[Path] = []
+    for base in (project_root, DATA_HOME):
+        root = Path(base).expanduser()
+        if not root.is_dir():
+            continue
+        if not any(os.path.normcase(str(root)) == os.path.normcase(str(known)) for known in roots):
+            roots.append(root)
 
     candidates = []
-    for child in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-        if child.is_dir() and (child / "GPT_SoVITS").is_dir():
-            candidates.append({"label": child.name, "path": str(child)})
+    seen = set()
+    for root in roots:
+        for child in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+            if child.is_dir() and (child / "GPT_SoVITS").is_dir():
+                key = os.path.normcase(str(child))
+                if key in seen:
+                    continue
+                seen.add(key)
+                candidates.append({"label": child.name, "path": str(child)})
     return candidates
 
 
@@ -43,7 +58,11 @@ def resolve_default_environment_root(project_root, configured_root=None):
     candidates = scan_gpt_sovits_roots(project_root)
     if candidates:
         return candidates[0]["path"]
-    return str(Path(project_root).expanduser() / "GPT-SoVITS")
+    # 扫描不到时的缺省引擎根：安装形态指向数据根（壳的引擎下载目标
+    # DATA_HOME\GPT-SoVITS），否则「默认配置」会把引擎根持久化到安装目录下的
+    # app\GPT-SoVITS，引擎下载完成后也对不上。仓库形态 DATA_HOME == REPO_ROOT，
+    # 行为与历史完全一致。
+    return str(Path(DATA_HOME).expanduser() / "GPT-SoVITS")
 
 
 def _first_matching_file(root, directory_names, suffixes):

@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import statistics
 import sys
 import time
@@ -102,7 +103,9 @@ def strip_language_tag(text: str) -> tuple[str, str | None]:
 
 def _sensevoice_snapshot() -> Path:
     """Locate the downloaded SenseVoiceSmall snapshot under the WebUI model cache."""
-    root = REPO_ROOT / ".guangpu_webui" / "models" / "models" / "iic--SenseVoiceSmall" / "snapshots"
+    home = (os.environ.get("XIANGHUA_HOME") or "").strip()
+    base = Path(home).expanduser() if home else REPO_ROOT
+    root = base / ".guangpu_webui" / "models" / "models" / "iic--SenseVoiceSmall" / "snapshots"
     if root.is_dir():
         candidates = sorted(path for path in root.iterdir() if path.is_dir())
         if candidates:

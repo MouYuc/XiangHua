@@ -23,9 +23,26 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_ASR_DIR = (
-    Path(__file__).resolve().parents[2] / "GPT-SoVITS" / "custom_data" / "asr"
-)
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+#: 兜底清单目录（仓库布局）。分发/安装形态必须走 :func:`default_asr_dir`——它跟随
+#: 已配置的 ``gpt_sovits_root``（与 ``timbre_refs.reference_files`` 同法）。A2 修复：
+#: 此前默认值写死仓库布局、忽略配置中的引擎根，单机开发恰好成立、分发必错。
+DEFAULT_ASR_DIR = REPO_ROOT / "GPT-SoVITS" / "custom_data" / "asr"
+
+
+def default_asr_dir() -> Path:
+    """清单目录的运行时默认值：配置里的引擎根优先，仓库布局兜底。"""
+    try:
+        # 延迟导入：config_store 不反向依赖本模块，这里仅防未来接缝变化成环。
+        from backend.services.config_store import load_config
+
+        root = str(load_config().get("gpt_sovits_root") or "").strip()
+    except Exception:  # pragma: no cover - 配置层不可用时不阻塞合成主链
+        root = ""
+    if root:
+        return Path(root) / "custom_data" / "asr"
+    return DEFAULT_ASR_DIR
 
 # Order is significant. A corrected transcript must win over an automatic one,
 # and the automatic whisper transcript wins over the raw ASR list.
@@ -145,7 +162,7 @@ def reference_pair_check(
 
 
 def _resolve_asr_dir(asr_dir: str | Path | None) -> Path:
-    return Path(asr_dir) if asr_dir is not None else DEFAULT_ASR_DIR
+    return Path(asr_dir) if asr_dir is not None else default_asr_dir()
 
 
 def _load_index(asr_dir: str | Path | None) -> dict[str, dict[str, _Entry]]:

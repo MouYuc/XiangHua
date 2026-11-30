@@ -31,13 +31,17 @@ from functools import partial
 from pathlib import Path
 
 from backend.infra.gpu import GPU_ARBITER
+from backend.infra.paths import (
+    CONFIG_DIR,
+    TRAIN_CHECKPOINT_FILE,
+    TRAIN_LOGS_DIR,
+    TRAIN_RUNS_DIR,
+    TRAIN_STATE_FILE,
+)
 
+# 程序根（scripts/patches 等随包代码在这里）；数据根（.guangpu_webui 等）走
+# backend.infra.paths 的 XIANGHUA_HOME 常量，不再本地重复推导（A1）。
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CONFIG_DIR = REPO_ROOT / ".guangpu_webui"
-TRAIN_STATE_FILE = CONFIG_DIR / "train_state.json"
-TRAIN_LOGS_DIR = CONFIG_DIR / "train_logs"
-TRAIN_RUNS_DIR = CONFIG_DIR / "train_runs"
-TRAIN_CHECKPOINT_FILE = CONFIG_DIR / "train_checkpoints.json"
 
 # 步骤状态
 ST_PENDING = "pending"   # 待办

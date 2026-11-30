@@ -12,14 +12,33 @@ in :mod:`backend.domain.text`) stays where it is.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CONFIG_DIR = REPO_ROOT / ".guangpu_webui"
+
+#: 数据根（A1，2026-11-23）：``XIANGHUA_HOME`` 指向可写数据区（.guangpu_webui/output/
+#: 引擎与用户资产的默认落点）。壳与安装器在拉起 Python 前设置该环境变量；
+#: 未设置时数据根 = REPO_ROOT，仓库/开发形态行为与历史完全一致。
+#: 注意：常量在 import 时绑定——打包形态下环境变量必须先于解释器就位（launcher.cs 负责）。
+def _data_home() -> Path:
+    raw = (os.environ.get("XIANGHUA_HOME") or "").strip()
+    if not raw:
+        return REPO_ROOT
+    return Path(raw).expanduser()
+
+DATA_HOME = _data_home()
+
+CONFIG_DIR = DATA_HOME / ".guangpu_webui"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 HISTORY_FILE = CONFIG_DIR / "history.json"
-OUTPUT_DIR = REPO_ROOT / "output"
+OUTPUT_DIR = DATA_HOME / "output"
 REFERENCE_AUDIO_DIR = CONFIG_DIR / "reference_audio"
+#: 训练状态/日志/产物索引（原 training.py 本地常量收编，随数据根走）。
+TRAIN_STATE_FILE = CONFIG_DIR / "train_state.json"
+TRAIN_LOGS_DIR = CONFIG_DIR / "train_logs"
+TRAIN_RUNS_DIR = CONFIG_DIR / "train_runs"
+TRAIN_CHECKPOINT_FILE = CONFIG_DIR / "train_checkpoints.json"
 REFERENCE_AUDIO_SUFFIXES = {".wav", ".mp3", ".m4a", ".flac", ".ogg"}
 MAX_REFERENCE_AUDIO_BYTES = 100 * 1024 * 1024
 MAX_PATCH_BYTES = 1024 * 1024

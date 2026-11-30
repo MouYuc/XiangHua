@@ -168,7 +168,7 @@ def load_history_with_downloads() -> list[dict[str, Any]]:
     history = load_history()
     missing = [str(entry.get("file") or "") for entry in history if not entry.get("download_id")]
     if not missing:
-        return history
+        return _with_file_exists(history)
 
     issued: dict[str, str] = {}
     for path in missing:
@@ -188,4 +188,52 @@ def load_history_with_downloads() -> list[dict[str, Any]]:
                 changed = True
         return current if changed else None
 
-    return _history_store().update(mutate)
+    return _with_file_exists(_history_store().update(mutate))
+
+
+def _with_file_exists(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """给每条历史实时附加 ``exists`` 字段（只读加法，不落盘、不改既有字段）。
+
+    ``output/`` 目录会被保留策略清理/裁剪，而历史条目只是活动日志——文件
+    消失不代表记录失效，文本信息仍要照常展示。这里逐条 stat 一次并标记
+    ``exists: true|false``，前端据此跳过播放器渲染，避免一次导航产生
+    几十条 ``GET /api/files/<id>`` 404。只加字段：``update`` 的返回值是
+    即将回写/已回写的磁盘数据，所以必须在 update 之后装饰，绝不把
+    ``exists`` 写进 history.json。
+
+    性能（2026-11-30 审计）：``downloads.json`` 在本函数里只读**一次**，凭据→
+    可下载路径也按 id 记忆。此前每条带凭据的条目各自 ``resolve_download``，
+    等于每条重读一次映射表（本机 85 条 / 448 条凭据 / 99KB 实测 94ms；
+    ``HISTORY_LIMIT=200`` 时会到数百 ms，且每次进入「记录」页都付一次）。
+    """
+    downloads: dict[str, dict[str, str]] | None = None  # 懒加载：没有凭据就不读文件
+    resolved: dict[str, Path | None] = {}
+    for entry in history:
+        exists = False
+        download_id = str(entry.get("download_id") or "")
+        if download_id and re.fullmatch(r"[0-9a-f]{32}", download_id):
+            if downloads is None:
+                downloads = _load_downloads()
+            if download_id not in resolved:
+                record = downloads.get(download_id) or {}
+                resolved[download_id] = _downloadable_path(record.get("path", ""))
+            exists = resolved[download_id] is not None
+        if not exists:
+            exists = _file_field_exists(entry)
+        entry["exists"] = exists
+    return history
+
+
+def _file_field_exists(entry: dict[str, Any]) -> bool:
+    """回退判定：凭据缺失/失效时看原始 ``file`` 字段（相对路径按既有惯例：当前 cwd）。
+
+    只认文件不认目录：历史引用的一定是音频，目录命中会让 ``exists=true`` 而
+    ``/api/files`` 仍失败。任何文件系统异常都兜底 False，绝不让列表接口 500。
+    """
+    file_field = str(entry.get("file") or "")
+    if not file_field:
+        return False
+    try:
+        return Path(file_field).expanduser().is_file()
+    except OSError:
+        return False

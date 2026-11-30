@@ -299,6 +299,76 @@ class JobRegistryListingTests(RegistryTestBase):
         self.assertAlmostEqual(record["progress"], 1.0)
 
 
+class JobRegistrySynthesisFailureVisibilityTests(RegistryTestBase):
+    """O1（2026-11-30）：全失败的合成任务不得在任务中心伪装成成功。
+
+    快照源头（synthesis_jobs）在此场景仍是 status=done 且 error 为空，
+    收集器必须从 completed/total 读出行级结果并如实上报。
+    """
+
+    def test_done_with_zero_completed_is_reported_failed(self) -> None:
+        snapshot = {
+            "job_id": "synth_zero",
+            "status": "done",
+            "phase": "done",
+            "total": 1,
+            "completed": 0,
+            "output_dir": "",
+            "outputs": [],
+            "error": "",
+            "message": "完成 0/1，输出目录：out",
+            "started_at": "2026-11-30 12:00:00",
+            "updated_at": "2026-11-30 12:01:00",
+        }
+        registry = self.make_registry(synthesis=[snapshot])
+        record = registry.list_jobs()["jobs"][0]
+
+        self.assertEqual(record["status"], "failed")
+        self.assertIn("全部台词合成失败", record["error"])
+        self.assertIn("合成页", record["error"])
+        self.assertFalse(record["cancelable"])
+
+    def test_done_with_partial_failures_keeps_done_and_titles_the_count(self) -> None:
+        snapshot = {
+            "job_id": "synth_partial",
+            "status": "done",
+            "phase": "done",
+            "total": 2,
+            "completed": 1,
+            "output_dir": "",
+            "outputs": [{"file": "a.wav"}],
+            "error": "",
+            "started_at": "2026-11-30 12:00:00",
+            "updated_at": "2026-11-30 12:01:00",
+        }
+        registry = self.make_registry(synthesis=[snapshot])
+        record = registry.list_jobs()["jobs"][0]
+
+        self.assertEqual(record["status"], "done")
+        self.assertEqual(record["title"], "合成 1/2 句（1 句失败）")
+        self.assertEqual(record["error"], "")
+
+    def test_done_with_all_lines_succeeding_is_untouched(self) -> None:
+        snapshot = {
+            "job_id": "synth_ok",
+            "status": "done",
+            "phase": "done",
+            "total": 2,
+            "completed": 2,
+            "output_dir": "",
+            "outputs": [],
+            "error": "",
+            "started_at": "2026-11-30 12:00:00",
+            "updated_at": "2026-11-30 12:01:00",
+        }
+        registry = self.make_registry(synthesis=[snapshot])
+        record = registry.list_jobs()["jobs"][0]
+
+        self.assertEqual(record["status"], "done")
+        self.assertEqual(record["title"], "合成 2/2 句")
+        self.assertEqual(record["error"], "")
+
+
 class JobRegistryFailureTests(RegistryTestBase):
     def test_one_broken_source_is_reported_without_breaking_the_listing(self) -> None:
         voice = [

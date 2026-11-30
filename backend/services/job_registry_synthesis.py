@@ -18,6 +18,7 @@ from backend.services.job_registry_common import (
     KIND_SYNTHESIS,
     KIND_VOICE_PREPARE,
     STATUS_DONE,
+    STATUS_FAILED,
     STATUS_QUEUED,
     STATUS_RUNNING,
     _as_int,
@@ -44,6 +45,13 @@ def collect_synthesis(registry: Any) -> list[dict[str, Any]]:
         completed = _as_int(snapshot.get("completed"))
         if completed is None:
             completed = _as_int(snapshot.get("current"))
+        # O1（2026-11-30）：行级失败不得在任务中心伪装成功。快照的
+        # completed/total 是唯一真相源：全部台词失败（completed==0 且 total>0）
+        # 时快照仍是 done 且 error 为空，这里改报 failed 并给出可行动文案；
+        # 部分失败保持 done（成功句子仍可下载），但标题带上失败句数。
+        all_failed = status == STATUS_DONE and bool(total) and total > 0 and completed == 0
+        if all_failed:
+            status = STATUS_FAILED
         progress = _clamp_progress(snapshot.get("progress"))
         if progress is None and total and completed is not None and total > 0:
             progress = max(0.0, min(1.0, completed / total))
@@ -53,11 +61,25 @@ def collect_synthesis(registry: Any) -> list[dict[str, Any]]:
             _record(
                 job_id=job_id,
                 kind=KIND_SYNTHESIS,
-                title=_synthesis_title(snapshot, total=total, completed=completed),
+                title=_synthesis_title(
+                    snapshot,
+                    total=total,
+                    completed=completed,
+                    failed=(
+                        total - completed
+                        if status == STATUS_DONE
+                        and total
+                        and total > 0
+                        and completed is not None
+                        and 0 < completed < total
+                        else None
+                    ),
+                ),
                 status=status,
                 progress=progress,
                 stage=_text(snapshot.get("phase")) or _text(snapshot.get("message")),
-                error=_text(snapshot.get("error")),
+                error=_text(snapshot.get("error"))
+                or ("全部台词合成失败，请在合成页查看行级原因。" if all_failed else ""),
                 started_at=_text(snapshot.get("started_at")),
                 updated_at=_text(snapshot.get("updated_at")) or _text(snapshot.get("started_at")),
                 cancelable=status in (STATUS_QUEUED, STATUS_RUNNING),
@@ -143,10 +165,19 @@ def collect_voice_prepare(registry: Any) -> list[dict[str, Any]]:
 
 
 def _synthesis_title(
-    snapshot: dict[str, Any], *, total: int | None, completed: int | None
+    snapshot: dict[str, Any],
+    *,
+    total: int | None,
+    completed: int | None,
+    failed: int | None = None,
 ) -> str:
     if total and total > 0:
-        return f"合成 {completed or 0}/{total} 句"
+        title = f"合成 {completed or 0}/{total} 句"
+        # ``failed`` is only passed for finished jobs — a running 1/12 must not
+        # be labelled with failures it has not reached yet.
+        if failed:
+            title += f"（{failed} 句失败）"
+        return title
     output_dir = _text(snapshot.get("output_dir"))
     if output_dir:
         name = Path(output_dir).name or output_dir
