@@ -16,7 +16,8 @@ if str(REPO_ROOT) not in sys.path:
 
 import backend.app as app_module
 from backend.api import deps
-from backend.services import voice_assets
+from backend.infra import paths as paths_mod
+from backend.services import core, voice_assets
 from backend.services.core import load_config
 
 
@@ -29,6 +30,31 @@ class VoiceCardRouteTests(unittest.TestCase):
         patcher = mock.patch.object(deps, "VOICE_CARDS", self.store)
         patcher.start()
         self.addCleanup(patcher.stop)
+        self._seed_config()
+
+    def _seed_config(self) -> None:
+        """声线卡要求「当前配置带参考音」，所以测试必须显式造一份配置。
+
+        2026-11-30 提交前审计：``tests/conftest.py`` 把数据根隔离到临时目录后，
+        这套用例暴露了隐藏耦合——它们此前实际读的是用户真实 ``config.json``
+        里的参考音。现在写进隔离数据根，用完删掉，不依赖也不污染环境。
+        """
+        home = paths_mod.DATA_HOME
+        self.ref_wav = home / "voice_card_test_ref.wav"
+        self.ref_wav.write_bytes(b"RIFF")
+        core.save_config(
+            {
+                "ref_audio": str(self.ref_wav),
+                "ref_text": "测试参考文本。",
+                "gpt_model": str(home / "s1v3.ckpt"),
+                "sovits_model": str(home / "s2Gv2Pro.pth"),
+            }
+        )
+        self.addCleanup(self._restore_config)
+
+    def _restore_config(self) -> None:
+        paths_mod.CONFIG_FILE.unlink(missing_ok=True)
+        self.ref_wav.unlink(missing_ok=True)
 
     def test_create_then_list_then_activate(self) -> None:
         created = self.client.post(
