@@ -464,8 +464,8 @@ const refBasename = computed(() => (config.ref_audio || '').split(/[\\/]/).pop()
         </span>
       </div>
 
-      <!-- 台词行 -->
-      <div class="script">
+      <!-- 台词行：内部可滚，需可聚焦才能用键盘滚动（2026-11-30 审计） -->
+      <div class="script" tabindex="0" role="region" aria-label="台词编辑区（可上下滚动）">
         <div v-for="(line, index) in lines" :key="index" class="line">
           <span class="no mono">{{ String(index + 1).padStart(2, '0') }}</span>
           <div class="body">
@@ -592,9 +592,13 @@ const refBasename = computed(() => (config.ref_audio || '').split(/[\\/]/).pop()
 </template>
 
 <style scoped>
-.wb{display:grid;grid-template-columns:minmax(0,1fr) 296px;align-items:start}
-.wb-main{padding:10px 36px 56px 0;min-width:0}
-.wb-ins{min-width:0}
+.wb{display:grid;grid-template-columns:minmax(0,1fr) 296px;align-items:stretch;flex:1;min-height:0}
+.wb-main{padding:10px 36px 16px 0;min-width:0;display:flex;flex-direction:column;min-height:0}
+.wb-ins{min-width:0;height:100%;min-height:0;overflow:hidden}
+.wb-ins .ins{height:100%;box-sizing:border-box;overflow-y:auto}
+/* 键盘可达：滚动容器可聚焦并给出可见焦点环（滚动条在桌面壳内被隐藏，
+   没有焦点提示时键盘用户无从判断当前滚动的是哪块）。 */
+.script:focus-visible,.wb-ins .ins:focus-visible{outline:2px solid var(--text2);outline-offset:-2px}
 
 /* —— 链接式次级操作（D .alink） —— */
 .alink{display:inline-flex;align-items:center;gap:5px;font-size:12.5px;color:var(--text2);border-bottom:1px solid transparent;padding:1px 0;cursor:pointer}
@@ -615,7 +619,8 @@ const refBasename = computed(() => (config.ref_audio || '').split(/[\\/]/).pop()
 .fmeta{font-family:var(--mono);font-size:11px;color:var(--text3)}
 
 /* —— 台词行（D .line） —— */
-.script{padding:0 12px;border-bottom:1px solid var(--border)}
+/* 内部可滚（滚动条是否显示由桌面壳模式决定，见 base.css） */
+.script{padding:0 12px 12px;border-bottom:1px solid var(--border);flex:1;min-height:0;overflow-y:auto}
 .line{border-top:1px solid var(--border);padding:14px 12px;margin:0 -12px;display:flex;gap:14px}
 .line:hover{background:var(--surface2)}
 .line .no{font-family:var(--mono);font-size:11.5px;color:var(--text3);width:22px;flex:none;padding-top:3px}

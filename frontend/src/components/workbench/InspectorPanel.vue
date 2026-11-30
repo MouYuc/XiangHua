@@ -118,7 +118,7 @@ function resetParams() {
 </script>
 
 <template>
-  <aside class="ins">
+  <aside class="ins" tabindex="0" role="region" aria-label="声音与参数检查器（可上下滚动）">
     <div class="ins-head">
       <b>检查器</b>
       <span class="r mono">{{ saveHint }}</span>

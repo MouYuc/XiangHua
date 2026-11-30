@@ -1,0 +1,30 @@
+/* 引导页独立入口的全局基线（2026-11-30 审计修复）。
+   main.ts 只引 tokens.css（变量层），刻意不引主应用 base.css（骨架/组件样式），
+   所以「浏览器默认」必须在这里显式收敛。缺这段时，无边框引导窗里会出现：
+   - body 的 8px UA margin → 纸面上露出白边；
+   - html/body 无高度 → .body-wrap 的 height:100% 失效、下半屏露出 body 白底；
+   - 默认 content-box → .body-wrap 的 36px 标题栏留白 + 上下 padding 撑出视口，
+     内部滚动形同虚设，固定标题栏还会盖住内容。
+   只做最小基线，不引入主应用任何布局/组件规则（隔离初衷不变）。 */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+}
+
+/* 引导页唯一滚动面是 .body-wrap（标题栏 fixed 在视口上），body 不再承担滚动。 */
+body {
+  overflow: hidden;
+}
+
+#app {
+  height: 100%;
+}

@@ -45,6 +45,17 @@ watch(cmdkOpen, (open) => {
   if (open) void voices.loadVoiceOptions()
 })
 
+/**
+ * 桌面壳标记（2026-11-30 审计）：只有 pywebview 壳里才隐藏滚动条（纸面观感），
+ * 浏览器里保留原生滚动条 + 键盘可达。桥是异步注入的，所以既看当前状态也听
+ * `pywebviewready`（早期探针可能 false）。
+ */
+function markDesktopShell() {
+  document.documentElement.classList.add('desktop-shell')
+}
+if ((window as Window & { pywebview?: unknown }).pywebview) markDesktopShell()
+window.addEventListener('pywebviewready', markDesktopShell, { once: true })
+
 onMounted(() => {
   void loadConfig()
   synthesis.initSynthesis()
@@ -53,7 +64,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="app-shell">
+  <div class="app-shell" :class="{ 'app-full': page === 'workbench' }">
     <div class="page">
       <!-- 顶部导航（D 稿） -->
       <nav class="nav">

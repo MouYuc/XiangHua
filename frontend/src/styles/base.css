@@ -12,6 +12,14 @@ svg.ic.sm{width:14px;height:14px}
 ::placeholder{color:var(--text3)}
 #app{min-height:100vh}
 
+/* ===== 桌面壳适配：仅壳内隐藏滚动条 =====
+   滚动能力完整保留（滚轮/键盘/触控板照常），只在 pywebview 桌面壳里不显示
+   滚动条本身（App.vue 检测到桥后给 <html> 加 .desktop-shell）。
+   浏览器/移动端保留原生滚动条与拖拽把手——隐藏后纯键盘/无滚轮用户无法滚动
+   （2026-11-30 审计：全局隐藏是真实的可访问性回退）。 */
+html.desktop-shell ::-webkit-scrollbar{display:none}
+html.desktop-shell *{scrollbar-width:none}
+
 /* ===== 通用控件（D .btn / .btn-dark 风格：1px 边框、2px 圆角、hover 反白） ===== */
 .btn-primary{display:inline-flex;align-items:center;justify-content:center;gap:7px;height:34px;padding:0 16px;border-radius:var(--rs);border:1px solid var(--primary);background:var(--primary);color:var(--on-primary);font-size:12.5px;font-weight:600}
 .btn-primary:hover{background:var(--primary-hover);border-color:var(--primary-hover)}
@@ -69,9 +77,14 @@ kbd{font:11px var(--mono);border:1px solid var(--border);border-radius:2px;paddi
 .v-avatar.dk{background:var(--primary);color:var(--on-primary);border-color:var(--primary)}
 
 /* ===== 应用骨架（D：顶部导航 + 1240px 单栏） ===== */
-.app-shell{min-height:100vh}
-.page{max-width:1240px;margin:0 auto;padding:0 48px}
-.nav{display:flex;align-items:center;gap:28px;padding:20px 0;border-bottom:1px solid var(--border)}
+/* 桌面壳适配：骨架满高成列，工作台等视图可 flex:1 吃满剩余高度，
+   行内容在各自内部滚动，页面级不再出现滚动条。 */
+.app-shell{min-height:100vh;display:flex;flex-direction:column}
+/* 工作台激活 = 桌面满高模式：骨架显式定高，flex 收缩链全部生效，
+   行内容在 .script / 检查器内部滚动，页面级不出现滚动条。 */
+.app-shell.app-full{height:100vh}
+.page{max-width:1240px;margin:0 auto;padding:0 48px;width:100%;flex:1;display:flex;flex-direction:column;min-height:0}
+.nav{display:flex;align-items:center;gap:28px;padding:20px 0;border-bottom:1px solid var(--border);flex:none}
 .brand{display:flex;align-items:baseline;gap:8px}
 .brand b{font-size:17px;font-weight:600;letter-spacing:.04em}
 .brand span{font-family:var(--mono);font-size:10.5px;color:var(--text3);letter-spacing:.18em}
@@ -80,7 +93,7 @@ kbd{font:11px var(--mono);border:1px solid var(--border);border-radius:2px;paddi
 .nav-links button:hover{color:var(--text);border-bottom-color:var(--border2)}
 .nav-links button.on{color:var(--text);font-weight:600;border-bottom-color:var(--text)}
 .nav-right{margin-left:auto;display:flex;align-items:center;gap:14px}
-.content{min-width:0}
+.content{min-width:0;flex:1;min-height:0;display:flex;flex-direction:column}
 .autosave{font-family:var(--mono);font-size:10.5px;color:var(--text3);letter-spacing:.08em}
 .kmd-btn{display:inline-flex;align-items:center;gap:8px;border:1px solid var(--border);border-radius:var(--rs);padding:5px 10px;font-size:12.5px;color:var(--text2);background:transparent}
 .kmd-btn:hover{border-color:var(--border2);color:var(--text)}

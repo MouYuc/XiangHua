@@ -110,6 +110,8 @@ export type HistoryEntry = {
   params: string
   name: string
   url: string
+  /** 音频文件是否仍在磁盘上（后端实时 stat）；旧后端缺省该字段按存在处理。 */
+  exists?: boolean
 }
 
 // —— 合成输出 / 健康检查 ——

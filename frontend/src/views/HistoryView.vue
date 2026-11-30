@@ -45,9 +45,18 @@ async function clear() {
   }
 }
 
-/** 后端没有 audio_url 时（download 凭据缺失）显示占位，不再渲染坏播放器。 */
+/**
+ * 能否渲染播放器：除 download 凭据缺失外，还要看后端实时标记的 exists——
+ * output/ 被清理后凭据可能仍在，但文件已消失，渲染 <audio> 会逐条 404。
+ * 防御式：exists 字段缺失（旧后端）按存在处理，向后兼容。
+ */
 function playable(entry: HistoryEntry) {
-  return Boolean(entry.url)
+  return Boolean(entry.url) && entry.exists !== false
+}
+
+/** exists=false 时给一条安静的弱化文案，替代会 404 的播放器。 */
+function missingReason(entry: HistoryEntry) {
+  return entry.exists === false ? '音频已清理' : '音频文件已清理或下载凭据缺失'
 }
 
 /** 记录来自不同批次：按 time 前缀（MM-DD）分组；页头搜索框可按文件名/内容过滤。 */
@@ -74,7 +83,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="page-wrap" style="max-width:860px">
+  <div class="page-wrap" style="max-width:1144px">
     <div class="h-row">
       <span class="lbl">记录</span>
       <span class="h-count">history · 最近 200 条 · 按 日期 分组</span>
@@ -93,10 +102,10 @@ onMounted(() => {
     <table class="rec">
       <thead>
         <tr>
-          <th style="width:34%">文件</th>
-          <th style="width:12%">时长</th>
-          <th style="width:30%">状态</th>
-          <th style="width:24%">操作</th>
+          <th style="width:38%">文件</th>
+          <th style="width:10%">时长</th>
+          <th style="width:24%">状态</th>
+          <th style="width:28%">操作</th>
         </tr>
       </thead>
       <tbody>
@@ -104,7 +113,7 @@ onMounted(() => {
           <tr>
             <td class="grp" colspan="4">{{ group.day }} <span class="c">· {{ group.rows.length }} 条</span></td>
           </tr>
-          <tr v-for="(entry, index) in group.rows" :key="`${entry.time}-${index}`" :class="{ off: !playable(entry) }">
+          <tr v-for="(entry, index) in group.rows" :key="`${entry.time}-${index}`" class="row" :class="{ off: !playable(entry) }">
             <td>
               <span class="fname" :class="{ dim: !playable(entry) }" :title="entry.text">{{ entry.name || '未命名' }}</span>
               <span v-if="entry.text" class="line-text">{{ entry.text }}</span>
@@ -114,7 +123,7 @@ onMounted(() => {
               <span v-if="playable(entry)" class="tag ink">已完成</span>
               <template v-else>
                 <span class="tag mut">文件缺失</span>
-                <span class="reason">音频文件已清理或下载凭据缺失</span>
+                <span class="reason">{{ missingReason(entry) }}</span>
               </template>
             </td>
             <td class="acts">
@@ -144,21 +153,22 @@ onMounted(() => {
 .h-row{display:flex;align-items:center;gap:12px;padding:22px 0 14px;flex-wrap:wrap}
 .h-row .r{margin-left:auto;display:flex;align-items:center;gap:10px}
 .h-count{font-family:var(--mono);font-size:11px;color:var(--text3)}
-.search-kbtn{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--border);border-radius:var(--rs);padding:5px 10px;width:210px;color:var(--text3);background:var(--surface)}
+.search-kbtn{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--border);border-radius:var(--rs);padding:5px 10px;width:260px;color:var(--text3);background:var(--surface)}
 .search-kbtn:hover{border-color:var(--border2)}
 .search-kbtn input{border:none;outline:none;background:none;font:inherit;font-size:12.5px;color:var(--text);width:100%}
 .search-kbtn:focus-within{border-color:var(--text2)}
 .mini.danger{color:var(--err);border-color:var(--err-bd)}
 .mini.danger:hover{background:var(--err-bg);color:var(--err);border-color:var(--err-bd)}
 
-table.rec{width:100%}
-table.rec :deep(th){letter-spacing:.14em}
-table.rec td{padding:9px 12px}
+table.rec{width:100%;table-layout:fixed}
+table.rec :deep(th){letter-spacing:.14em;text-align:left}
+table.rec td{padding:10px 12px;overflow:hidden}
+table.rec tbody tr.row:hover{background:var(--surface2)}
 table.rec td.grp{font-family:var(--mono);font-size:11px;color:var(--text);letter-spacing:.1em;background:var(--surface2);border-bottom:1px solid var(--border2);padding:7px 12px}
 table.rec td.grp .c{color:var(--text3)}
 .fname{font-family:var(--mono);font-size:12.5px;color:var(--text)}
 .fname.dim{color:var(--text3)}
-.line-text{display:block;font-size:11.5px;color:var(--text3);max-width:280px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.line-text{display:block;font-size:11.5px;color:var(--text3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .len{font-size:12px;color:var(--text2)}
 .tag.ink{border-color:var(--text);color:var(--text)}
 .reason{font-size:12px;color:var(--text3);margin-left:7px}
