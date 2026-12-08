@@ -859,3 +859,26 @@ XIANGHUA_HOME + bin_dir 挂 PATH）、训练链路（全部 step cwd=引擎根�
 
 **遗留**：旧历史条目时长仍显示「—」（不为补列去 ffprobe 整份历史）；音色转换能力仍停用（第三方目录未分发）；
 `desktop/shell` 下 e2e 驱动脚本仍含本机绝对路径。**本轮未提交、未推送**（按约定由用户自行提交）。
+
+---
+
+## 0u. 2026-12-08 版本号统一为 1.0.0 beta（单一来源）
+
+- **用户拍板**：对外版本回到 **1.0.0 beta**（1.0.16–1.0.21 只是本机内部迭代号，不再对外）。
+- **后端单一来源**：新增 `backend/infra/version.py:APP_VERSION = "1.0.0 beta"`；
+  `FastAPI(version=APP_VERSION)`（`/docs` 展示）与 `GET /api/health`、`/v1/health` 的
+  `version` 字段都取这一处。
+- **前端**：新增 `frontend/src/lib/version.ts:APP_VERSION`；设置弹窗页脚改为
+  「像话 XiangHua v1.0.0 beta · 本地单用户 · AGPL-3.0」（纯展示，避免多打一次接口；
+  两处都写了"改版本需同步"的注释）。
+- **打包**：`build_installer.ps1` 默认 `-Version "1.0.0 beta"`，文件名空格换连字符
+  → `XiangHua-1.0.0-beta-setup.exe`；`installer.iss` 用 ISPP `StringChange` 派生
+  `VersionSlug`（`OutputBaseFilename=XiangHua-{#VersionSlug}-setup`），
+  `AppVersion/AppVerName` 展示「1.0.0 beta」，`VersionInfoVersion=1.0.0.0`
+  保证 exe 属性里有纯数字「文件版本」。README 的版本行、安装包文件名、构建命令同步。
+- **测试**：`test_api_versioning` 与 `test_platform_features` 原先断言 `/health` 精确等于
+  `{"status":"ok"}`，改为断言 `status` 与 `version` 字段（版本字段是新增契约）。
+- **验证**：后端 698 passed / 5 skipped、ruff 全绿；前端 101 passed + `vite build`；
+  桌面壳 68 passed。安装包重打产物 `XiangHua-1.0.0-beta-setup.exe`（88.70 MB，
+  ProductVersion 实测为 `1.0.0 beta`）。
+- **发版**：README「方式一」新增 Releases 下载入口（`releases/latest`）；Release tag 用 `v1.0.0-beta`。

@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from backend.api import deps
+from backend.infra.version import APP_VERSION
 from backend.schemas import (
     BatchExportRequest,
     SynthesisRequest,
@@ -26,7 +27,8 @@ router = APIRouter()
 
 @router.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok"}
+    # version 供桌面壳/运维确认「装的包是哪个版本」；/docs 里也取同一来源。
+    return {"status": "ok", "version": APP_VERSION}
 
 @router.post("/batch/export")
 def export_batch(request: BatchExportRequest) -> dict[str, Any]:

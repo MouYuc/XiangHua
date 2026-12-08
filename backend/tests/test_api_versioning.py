@@ -41,7 +41,10 @@ class ApiVersioningTests(unittest.TestCase):
         for prefix in ("/api", "/v1"):
             response = self.client.get(f"{prefix}/health")
             self.assertEqual(response.status_code, 200, prefix)
-            self.assertEqual(response.json(), {"status": "ok"})
+            body = response.json()
+            self.assertEqual(body["status"], "ok")
+            # 版本号与仓库/安装包同源（backend.infra.version.APP_VERSION）
+            self.assertTrue(body["version"].startswith("1.0.0"), body)
 
     def test_config_and_overview_keep_their_shape_on_v1(self) -> None:
         config = self.client.get("/v1/config")

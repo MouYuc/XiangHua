@@ -15,6 +15,7 @@ import { useConfig } from '@/composables/useConfig'
 import { useSynthesis } from '@/composables/useSynthesis'
 import { useTheme } from '@/composables/useTheme'
 import { useToast } from '@/composables/useToast'
+import { APP_VERSION } from '@/lib/version'
 
 const emit = defineEmits<{ (event: 'close'): void }>()
 
@@ -308,7 +309,7 @@ onMounted(() => {
       <p v-if="doctor" class="doctor">{{ doctor.summary }}</p>
     </div>
     <div class="mf">
-      <span>像话 XiangHua · 本地单用户 · AGPL-3.0</span>
+      <span>像话 XiangHua v{{ APP_VERSION }} · 本地单用户 · AGPL-3.0</span>
       <button class="close" type="button" @click="emit('close')">关闭</button>
     </div>
   </div>

@@ -7,10 +7,10 @@
 #     %LOCALAPPDATA%\XiangHua（卸载不碰用户数据）；
 #   * 不触碰 build\portable（那是我本机体验/调试用的现行便携布局）。
 #
-# 用法：pwsh -File build_installer.ps1 [-Version 1.0.0]
-# 产物：desktop\packaging\build\installer\XiangHua-<Version>-setup.exe
+# 用法：pwsh -File build_installer.ps1 [-Version "1.0.0 beta"]
+# 产物：desktop\packaging\build\installer\XiangHua-<Version，空格换成连字符>-setup.exe
 param(
-    [string]$Version = "1.0.0"
+    [string]$Version = "1.0.0 beta"
 )
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path          # desktop\packaging
@@ -93,7 +93,8 @@ $iss = Join-Path $here "installer.iss"
 & $iscc /DStage="$stage" "/DVersion=$Version" $iss
 if ($LASTEXITCODE -ne 0) { throw "ISCC 打包失败" }
 
-$setup = Join-Path $here "build\installer\XiangHua-$Version-setup.exe"
+$slug = ($Version -replace '\s+', '-')                        # 文件名不带空格：1.0.0 beta → 1.0.0-beta
+$setup = Join-Path $here "build\installer\XiangHua-$slug-setup.exe"
 $size = "{0:N1} MB" -f ((Get-Item $setup).Length / 1MB)
 Write-Host "[installer] 完成：$setup（$size）"
 Write-Host "[installer] 正式分发前签名：pwsh -File sign.ps1 -Files `"$setup`""

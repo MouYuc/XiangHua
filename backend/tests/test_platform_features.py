@@ -231,7 +231,7 @@ class ApiKeyAdminApiTests(unittest.TestCase):
             self.assertEqual(client.get("/v1/health").status_code, 401)
             ok = client.get("/v1/health", headers={"X-API-Key": token})
             self.assertEqual(ok.status_code, 200)
-            self.assertEqual(ok.json(), {"status": "ok"})
+            self.assertEqual(ok.json()["status"], "ok")
 
             revoked = client.delete(f"/api/api-keys/{listed[0]['key_id']}")
             self.assertEqual(revoked.status_code, 204)

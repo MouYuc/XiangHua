@@ -20,8 +20,10 @@
 #define Stage "build\portable"
 #endif
 #ifndef Version
-#define Version "1.0.0"
+#define Version "1.0.0 beta"
 #endif
+; 文件名不带空格（"1.0.0 beta" → "1.0.0-beta"），与 build_installer.ps1 的 $slug 保持一致
+#define VersionSlug StringChange(Version, " ", "-")
 
 [Setup]
 ; AppId：未定义时 Inno 按 AppName 自动生成（与历史安装一致）；
@@ -32,6 +34,8 @@ AppId={#TestAppId}
 AppName=像话 XiangHua
 AppVersion={#Version}
 AppVerName=像话 XiangHua {#Version}
+; 展示版本允许带阶段标签（1.0.0 beta），但 exe 属性里的「文件版本」必须是纯数字
+VersionInfoVersion=1.0.0.0
 AppPublisher=XiangHua
 ; per-user 安装：无需管理员权限；{autopf} 自动映射到 %LOCALAPPDATA%\Programs
 PrivilegesRequired=lowest
@@ -39,7 +43,7 @@ DefaultDirName={autopf}\XiangHua
 DefaultGroupName=像话 XiangHua
 DisableProgramGroupPage=yes
 OutputDir=build\installer
-OutputBaseFilename=XiangHua-{#Version}-setup
+OutputBaseFilename=XiangHua-{#VersionSlug}-setup
 Compression=lzma2
 SolidCompression=yes
 ArchitecturesInstallIn64BitMode=x64compatible

@@ -2,7 +2,7 @@
 
 > **在自己电脑上跑的角色声线工作台：一段录音建声音，逐行写台词，整集带字幕交付。**
 
-版本 1.0.20 · Windows 10/11（桌面安装版）· AGPL-3.0 · 全部计算在本机，不上传任何音频
+版本 1.0.0 beta · Windows 10/11（桌面安装版）· AGPL-3.0 · 全部计算在本机，不上传任何音频
 
 ![工作台：左边写台词、右边调声音，结果直接长在每一行下面](docs/images/03-workbench.png)
 
@@ -29,9 +29,11 @@
 
 ### 方式一 · 安装包（推荐给只想用的人）
 
+到 **[Releases](https://github.com/MouYuc/XiangHua/releases/latest)** 下载最新的 `XiangHua-<版本>-setup.exe`（或按文末「构建桌面安装包」自行构建）。
+
 | 步骤 | 做什么 | 会发生什么 |
 |---|---|---|
-| 1 | 双击 `XiangHua-1.0.20-setup.exe` | per-user 安装，**不需要管理员权限**，装到 `%LOCALAPPDATA%\Programs\XiangHua` |
+| 1 | 双击 `XiangHua-1.0.0-beta-setup.exe` | per-user 安装，**不需要管理员权限**，装到 `%LOCALAPPDATA%\Programs\XiangHua` |
 | 2 | 首次启动 | 打开「首启引导页」，自动下载运行环境 / 引擎 / 模型（合计约 **12.9 GB**，**断点续传**，可随时关掉，下次接着下） |
 | 3 | 进度走完点「进入像话」 | 进入工作台。引擎与模型、你的声音数据都在 `%LOCALAPPDATA%\XiangHua`，与安装目录分离 |
 
@@ -138,8 +140,8 @@ bash setup.sh
 
 ```powershell
 cd frontend; npm run build; cd ..            # 前端产物 frontend\dist
-pwsh -File desktop\packaging\build_installer.ps1 -Version 1.0.20
-# 产物：desktop\packaging\build\installer\XiangHua-1.0.20-setup.exe（约 88.7 MB）
+pwsh -File desktop\packaging\build_installer.ps1 -Version "1.0.0 beta"
+# 产物：desktop\packaging\build\installer\XiangHua-1.0.0-beta-setup.exe（约 88.7 MB）
 ```
 
 - 安装集是**干净 stage**：裸 embeddable Python + 壳依赖（`shell_libs` 与后端 site-packages 隔离，避免 pydantic_core DLL 锁死），**不带 torch/模型**，其余首启下载；

@@ -43,6 +43,7 @@ from backend.api.routers import (
 )
 from backend.infra.gpu import GpuBusyTimeout
 from backend.infra.logging import configure_logging, get_logger
+from backend.infra.version import APP_VERSION
 from backend.services import core, media_ingest
 from backend.services.job_store import JobStore
 from backend.services.request_guard import RequestGuardMiddleware
@@ -239,7 +240,7 @@ def _mount_frontend(app: FastAPI) -> None:
 
 def create_app() -> FastAPI:
     configure_logging()
-    app = FastAPI(title="XiangHua API", version="1.1.0", lifespan=_lifespan)
+    app = FastAPI(title="XiangHua API", version=APP_VERSION, lifespan=_lifespan)
     # Order matters: middleware added later sits *outside*, so the guard — which
     # validates Host/Origin and rejects /v1 calls without a key before the body is
     # read — is registered after CORS on purpose.
