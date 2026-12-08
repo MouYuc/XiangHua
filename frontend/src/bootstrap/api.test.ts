@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { downloadAsset, enterBackend, fetchStatus, installDeps } from './api'
+import { downloadAsset, enterBackend, fetchStatus, installDeps, retryBackend } from './api'
 
 type FetchHandler = (path: string, init?: RequestInit) => unknown
 
@@ -83,5 +83,19 @@ describe('bootstrap api', () => {
 
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ ready: true }) }) as Response))
     await expect(enterBackend()).rejects.toThrow('后端未返回 url')
+  })
+
+  it('retryBackend POST /api/bootstrap/backend/retry；ok:false 显式抛错', async () => {
+    const fetchMock = stubFetch(() => ({ ok: true, ready: false, port: 7861, error: '后端启动超时' }))
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await retryBackend()
+    expect(fetchMock).toHaveBeenCalledWith('/api/bootstrap/backend/retry', { method: 'POST' })
+    expect(result.ready).toBe(false)
+    expect(result.error).toBe('后端启动超时')
+
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true, status: 200, json: async () => ({ ok: false, error: '无可用端口' }),
+    }) as Response))
+    await expect(retryBackend()).rejects.toThrow('无可用端口')
   })
 })

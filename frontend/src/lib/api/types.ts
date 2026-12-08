@@ -80,6 +80,37 @@ export type VoiceCardPatchInput = {
   active_version?: string
 }
 
+/**
+ * `POST /api/voice-cards/current/reset`：解绑当前声线卡，回到「当前音色」。
+ *
+ * 之前前端只改内存里的 `voice_card_id`/`voice_profile_id`，从不落盘，于是
+ * 「用于合成」看起来成功、刷新即回滚，后端还继续拿旧卡做删除守卫。
+ */
+export type VoiceCardResetResult = { message: string; config: Partial<Config> }
+
+// —— 引擎环境（扫描 / 采纳） ——
+
+export type EnvironmentCandidate = { label: string; path: string }
+
+export type EnvironmentScanResult = {
+  config: Partial<Config>
+  rows: EnvironmentRow[]
+  candidates: EnvironmentCandidate[]
+  /** 当前配置的引擎根目录（可能是空串）。 */
+  selected: string
+  /** 扫到但当前未使用的推荐目录；空串 = 无需切换。 */
+  recommended: string
+  restart_required: boolean
+}
+
+export type EnvironmentSelectResult = {
+  config: Partial<Config>
+  rows: EnvironmentRow[]
+  selected: string
+  restart_required: boolean
+  message: string
+}
+
 // —— 任务中心 ——
 
 export type JobRecord = {
@@ -112,6 +143,8 @@ export type HistoryEntry = {
   url: string
   /** 音频文件是否仍在磁盘上（后端实时 stat）；旧后端缺省该字段按存在处理。 */
   exists?: boolean
+  /** 产物时长（秒）；2026-12 之前的历史条目没有该字段，前端显示「—」。 */
+  duration?: number | null
 }
 
 // —— 合成输出 / 健康检查 ——
@@ -153,13 +186,35 @@ export type SynthesisSnapshot = {
   error: string
   message?: string
   revision?: number
+  /** 读回判定可用性（后端 `_public_synthesis_snapshot` 注入，旧后端可能没有）。 */
+  readback?: ReadbackStatus | null
 }
 export type SynthesisStreamEvent =
   | { type: 'snapshot'; snapshot: SynthesisSnapshot; revision?: number }
   | { type: 'semantic_token'; output_index: number; token_index: number; semantic_frame_rate: number; revision?: number }
   | { type: 'output_completed'; output_index: number; semantic_token_count: number; semantic_frame_rate: number; revision?: number }
   | { type: 'output_failed'; output_index: number; error: string; revision?: number }
-export type SynthesisReadiness = { status: 'idle' | 'warming' | 'ready' | 'failed'; message: string; error: string }
+export type SynthesisReadiness = {
+  status: 'idle' | 'warming' | 'ready' | 'failed'
+  message: string
+  error: string
+  /**
+   * 引擎根目录已切换，但进程里已导入的是另一个环境：只有重启后端才真正生效。
+   * 后端 `/api/synthesis/readiness` 一直返回该字段，前端此前完全没接管，
+   * 于是界面显示「引擎就绪」而每一次合成都会失败。
+   */
+  restart_required?: boolean
+}
+
+/**
+ * 读回判定（SenseVoice）的可用性。合成快照里每个 job 都带 `readback`，
+ * 不可用时选 take 静默降级为「只用第一个 take」——原因必须能显示出来。
+ */
+export type ReadbackStatus = {
+  available: boolean
+  attempted: boolean
+  reason: string
+}
 
 // —— 参考音（含质量门禁报告；判定阈值在后端，前端如实呈现） ——
 

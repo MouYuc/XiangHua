@@ -42,12 +42,56 @@ export interface BackendStatus {
   ready: boolean
   /** 后端端口；未拉起为 null。 */
   port: number | null
+  /**
+   * 后端起不来/还没就绪的原因（中文）。后端反复失败时这是页面唯一的解释来源——
+   * 过去 status 只有 ready/port，用户看到全绿 + 灰按钮却没有任何线索。
+   */
+  error?: string
+  /** 连续拉起失败次数（达到上限后不再自动重试，需要人工「重试启动后端」）。 */
+  spawn_failures?: number
+  /** 后端正在启动（首次加载 10-20 秒），不是失败——前端别把它染成红色。 */
+  starting?: boolean
 }
 
 export interface BootstrapStatus {
   deps: DepsStatus
   assets: AssetStatus[]
   backend: BackendStatus
+  /** 聚合（波形/极简列表共用的真相源）；旧后端缺省时 UI 走回退分支。 */
+  agg?: AggStatus
+}
+
+/** 聚合状态：总量/速度/ETA/最小进入条件 + 归一后的条目列表。 */
+export interface AggStatus {
+  /** 总进度百分比（0-100）。 */
+  pct: number
+  done_bytes: number
+  total_bytes: number
+  /** 全局速度 MB/s；速度未知为 null。 */
+  speed_mbps: number | null
+  /** 预计剩余分钟；未知为 null。 */
+  eta_min: number | null
+  /** 最小进入条件（运行环境 + 必需资产 present + 后端 ready）；唯一权威判定。 */
+  enter_ready: boolean
+  /** 还没满足进入条件的原因（中文，可行动）；空数组 = 可进入。 */
+  blockers?: string[]
+  /** 数据根所在卷的剩余字节数（0/缺省 = 未知）。 */
+  free_bytes?: number
+  /** 归一条目：首项为 deps（运行环境），其后为 assets。 */
+  items: AggItem[]
+}
+
+/** 聚合条目：deps 与 asset 的归一形状。 */
+export interface AggItem {
+  key: string
+  label: string
+  stage: string
+  present: boolean
+  ok: boolean | null
+  got: number
+  total: number
+  note: string
+  error: string
 }
 
 /** POST /api/bootstrap/enter 的响应：真后端的可导航地址。 */

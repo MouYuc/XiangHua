@@ -169,14 +169,19 @@ class SynthesisJobManager:
 
         def _run() -> None:
             try:
-                result = core.synthesize_lines(
-                    cfg,
-                    text,
-                    output_dir,
-                    progress_cb=_progress,
-                    event_cb=_event,
-                    should_stop=job.cancel_event.is_set,
-                )
+                # 把 job_id 交给管道，合成持有 GPU 租约时 /api/overview 的
+                # gpu.holder 才能指出是哪一条任务占着卡（此前恒为空串）。
+                from backend.pipeline.synthesis import job_scope
+
+                with job_scope(job_id):
+                    result = core.synthesize_lines(
+                        cfg,
+                        text,
+                        output_dir,
+                        progress_cb=_progress,
+                        event_cb=_event,
+                        should_stop=job.cancel_event.is_set,
+                    )
             except core.SynthesisCancelled as exc:
                 # Cancellation is not a failure: no error text, and whatever was
                 # already produced stays downloadable.
@@ -203,6 +208,34 @@ class SynthesisJobManager:
                     },
                 )
                 return
+            # 行级失败不会中止整批，所以"跑完了"不等于"成功了"：全部台词都失败时
+            # 终态必须是 failed，不能让任务中心显示一条绿色的成功任务。
+            total = int(result["total"] or 0)
+            completed = int(result["completed"] or 0)
+            failed = max(0, total - completed)
+            if total > 0 and completed == 0:
+                self.update(
+                    job_id,
+                    {
+                        "status": "failed",
+                        "phase": "failed",
+                        "progress": 1.0,
+                        "current": total,
+                        "total": total,
+                        "completed": 0,
+                        "current_text": "",
+                        "rendered_text": "",
+                        "output_dir": str(result["output_dir"]),
+                        "outputs": list(result["outputs"]),
+                        "error": f"全部 {total} 句合成失败，请查看逐句原因。",
+                        "message": f"全部 {total} 句合成失败，输出目录：{result['output_dir']}",
+                        "ended_at": _now(),
+                    },
+                )
+                return
+            done_message = f"完成 {completed}/{total}，输出目录：{result['output_dir']}"
+            if failed:
+                done_message = f"完成 {completed}/{total}（{failed} 句失败），输出目录：{result['output_dir']}"
             self.update(
                 job_id,
                 {
@@ -217,7 +250,7 @@ class SynthesisJobManager:
                     "output_dir": str(result["output_dir"]),
                     "outputs": list(result["outputs"]),
                     "error": "",
-                    "message": f"完成 {result['completed']}/{result['total']}，输出目录：{result['output_dir']}",
+                    "message": done_message,
                     "ended_at": _now(),
                     **{
                         key: result[key]

@@ -26,7 +26,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from backend.infra.logging import get_logger
 from backend.infra.paths import CONFIG_DIR
+
+logger = get_logger("xianghua.provenance")
 
 PROVENANCE_SCHEMA_VERSION = 1
 PROVENANCE_KEY_FILE = CONFIG_DIR / "provenance.key"
@@ -34,30 +37,103 @@ SIGNATURE_ALGORITHM = "hmac-sha256"
 _SIGNATURE_FIELDS = ("signature", "signature_algorithm")
 
 
+class ProvenanceKeyError(RuntimeError):
+    """The server signing key exists but cannot be read/created right now.
+
+    Never silently replaced by a fresh key: rotating the key invalidates every
+    sidecar this installation ever signed, so "I could not open the file" must
+    surface as an error instead of becoming a silent, permanent data loss.
+    """
+
+
 def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _read_key(key_path: Path) -> bytes | None:
+    """Read the 32-byte key; ``None`` when the file does not exist.
+
+    Raises :class:`ProvenanceKeyError` when the file exists but cannot be read.
+    """
+    try:
+        raw_text = key_path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ProvenanceKeyError(
+            f"溯源签名密钥暂时不可读：{key_path.name}（{exc}），未重建以免历史凭据全部失效。"
+        ) from exc
+    try:
+        raw = bytes.fromhex(raw_text)
+    except ValueError:
+        return b""
+    return raw if len(raw) == 32 else b""
+
+
+def _create_key_file(key_path: Path) -> bytes:
+    """Create the key file exclusively; a concurrent creator wins the race.
+
+    ``O_EXCL`` matters because two threads can synthesize their first line at
+    the same time: without it both would generate a key, one would overwrite the
+    other, and the first line's sidecar would never verify.
+    """
+    key = secrets.token_bytes(32)
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        descriptor = os.open(key_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        existing = _read_key(key_path)
+        if existing:
+            return existing
+        raise ProvenanceKeyError(
+            f"溯源签名密钥文件已存在但内容无效：{key_path.name}"
+        ) from None
+    except OSError as exc:
+        raise ProvenanceKeyError(
+            f"无法创建溯源签名密钥：{key_path.parent}（{exc}）"
+        ) from exc
+    try:
+        os.write(descriptor, key.hex().encode("utf-8"))
+    finally:
+        os.close(descriptor)
+    return key
+
+
+def _quarantine_bad_key(key_path: Path) -> None:
+    """Move an unparsable key aside before generating a replacement."""
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup = key_path.with_name(f"{key_path.name}.corrupt-{stamp}")
+    try:
+        os.replace(key_path, backup)
+    except OSError as exc:
+        raise ProvenanceKeyError(
+            f"溯源签名密钥内容无效且无法备份（{key_path.name}）：{exc}"
+        ) from exc
+    logger.error(
+        "溯源签名密钥内容无效，已备份为 %s 并重建；旧凭据将无法通过校验。", backup.name
+    )
 
 
 def get_or_create_server_key(path: Path | None = None) -> bytes:
     """Return the 32-byte HMAC key, creating the hex key file on first use.
 
-    An existing file that is unreadable, not valid hex, or not exactly
-    32 bytes is treated as absent and regenerated — a corrupt key file can
-    not verify anything, so a fresh key is the only sane recovery.
+    Three distinct cases, deliberately not conflated:
+
+    * file missing -> create it (``O_EXCL``, so concurrent first use is safe);
+    * file exists but unreadable (``WinError 32``/``5``, IO error) -> raise
+      :class:`ProvenanceKeyError`; the key is *not* rotated;
+    * file exists but is not 32 hex bytes -> back it up as
+      ``provenance.key.corrupt-<ts>`` and create a fresh key, because an
+      unparsable key can never verify anything.
     """
     key_path = Path(path) if path is not None else PROVENANCE_KEY_FILE
-    try:
-        raw = bytes.fromhex(key_path.read_text(encoding="utf-8").strip())
-        if len(raw) == 32:
-            return raw
-    except (OSError, ValueError):
-        pass
-    key = secrets.token_bytes(32)
-    key_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = key_path.with_name(f"{key_path.name}.tmp-{uuid.uuid4().hex[:8]}")
-    tmp.write_text(key.hex(), encoding="utf-8")
-    os.replace(tmp, key_path)
-    return key
+    existing = _read_key(key_path)
+    if existing is None:
+        return _create_key_file(key_path)
+    if len(existing) == 32:
+        return existing
+    _quarantine_bad_key(key_path)
+    return _create_key_file(key_path)
 
 
 def _file_sha256(path: Path) -> str:
@@ -195,8 +271,14 @@ def verify_provenance(audio_path: Path, sidecar_path: Path | None = None) -> dic
     if not signature:
         return {"valid": False, "reason": "溯源凭据缺少签名。", "manifest": manifest}
     unsigned = {key: value for key, value in manifest.items() if key not in _SIGNATURE_FIELDS}
+    try:
+        server_key = get_or_create_server_key()
+    except ProvenanceKeyError as exc:
+        # A key we cannot read is not "the file was tampered with"; say what
+        # actually happened instead of accusing the user's asset.
+        return {"valid": False, "reason": f"服务端签名密钥不可用：{exc}", "manifest": manifest}
     expected = hmac.new(
-        get_or_create_server_key(),
+        server_key,
         _canonical_json(unsigned).encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()

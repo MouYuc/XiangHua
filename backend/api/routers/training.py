@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ from typing import Any
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 
 from backend.api import deps
+from backend.infra.atomic import atomic_write_text
 from backend.schemas import (
     FeatureRequest,
     ModelRunRequest,
@@ -57,6 +59,26 @@ from backend.services.training import (
 )
 
 router = APIRouter()
+
+
+def _unique_upload_path(directory: Path, filename: str) -> Path:
+    """``directory/filename``, or a timestamped sibling when that already exists.
+
+    Uploads are the user's own recordings: silently overwriting one because the file
+    name repeated would change what the next training run is made of.
+    """
+    candidate = directory / filename
+    if not candidate.exists():
+        return candidate
+    stem = Path(filename).stem or "recording"
+    suffix = Path(filename).suffix
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    candidate = directory / f"{stem}-{stamp}{suffix}"
+    counter = 2
+    while candidate.exists():
+        candidate = directory / f"{stem}-{stamp}-{counter}{suffix}"
+        counter += 1
+    return candidate
 
 
 @router.get("/training/status")
@@ -116,14 +138,20 @@ async def training_slice(
     root = deps._root_or_400(config)
     if min_length < min_gap or min_gap < 10 or keep_silence < 10:
         raise HTTPException(status_code=400, detail="参数不满足约束：最短段长 >= 最短间隔 >= 10，保留静音 >= 10。")
-    filename = Path(deps._upload_filename(recording, "recording.wav")).name
+    filename = Path(deps._upload_filename(recording, "recording.wav")).name or "recording.wav"
     raw = root / "custom_data" / "raw"
     raw.mkdir(parents=True, exist_ok=True)
-    destination = raw / filename
+    # 同名重传不再覆盖上一段录音：那是用户的原始素材，被静默替换后切片结果与
+    # 之前训练用的数据就悄悄换了人。重名改为追加时间戳，并把实际落盘名返回。
+    destination = _unique_upload_path(raw, filename)
     with destination.open("wb") as output:
         shutil.copyfileobj(recording.file, output)
     job_id = start_job("slice", "录音切片", cmd_slice(str(root), silence_threshold, min_length, min_gap, keep_silence))
-    return {"job_id": job_id, **deps._job_message("slice", f"切片任务已启动。录音已放入 {destination}。")}
+    return {
+        "job_id": job_id,
+        "filename": destination.name,
+        **deps._job_message("slice", f"切片任务已启动。录音已保存为 {destination.name}。"),
+    }
 
 @router.post("/training/asr")
 def training_asr(request: ModelRunRequest) -> dict[str, Any]:
@@ -193,9 +221,21 @@ def skip_transcript() -> dict[str, Any]:
     if not source.exists():
         raise HTTPException(status_code=404, detail="还没有识别结果，请先完成 Whisper 识别。")
     destination = root / "custom_data" / "asr" / "sliced_corrected.list"
-    shutil.copy2(source, destination)
+    # "跳过校对"以前直接覆盖人工改过的清单：用户在页面上花时间校对过的文本，被
+    # 一次误点整个冲掉。存在就先备份（命名与媒体导入的备份一致，自动保留最近 3 份）。
+    backup_name = ""
+    if destination.is_file():
+        backup = destination.with_name(
+            f"{destination.name}.bak-{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        )
+        shutil.copy2(destination, backup)
+        backup_name = backup.name
+    atomic_write_text(destination, source.read_text(encoding="utf-8"))
     mark_step("correct", ST_DONE, note="直接使用识别结果")
-    return deps._job_message("correct", "已直接使用识别结果。广普错字较多，建议仍抽时间校对。")
+    message = "已直接使用识别结果。广普错字较多，建议仍抽时间校对。"
+    if backup_name:
+        message = f"已直接使用识别结果（原校对清单已备份为 {backup_name}）。广普错字较多，建议仍抽时间校对。"
+    return deps._job_message("correct", message)
 
 @router.post("/training/features")
 def training_features(request: FeatureRequest) -> dict[str, Any]:

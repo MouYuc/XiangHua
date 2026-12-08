@@ -67,6 +67,11 @@ _STATUS_ALIASES = {
     "in_progress": STATUS_RUNNING,
     "in-progress": STATUS_RUNNING,
     "started": STATUS_RUNNING,
+    # media sessions transcode the upload on a worker thread before analysis; it
+    # used to have no alias at all and fell through to "unknown", which the task
+    # centre renders nowhere (the task simply disappeared while it was working).
+    "uploading": STATUS_RUNNING,
+    "transcoding": STATUS_RUNNING,
     # done
     "done": STATUS_DONE,
     "success": STATUS_DONE,

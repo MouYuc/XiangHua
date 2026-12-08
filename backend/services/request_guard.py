@@ -29,6 +29,7 @@ Policy summary (all knobs are environment variables):
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 from pathlib import Path
@@ -37,6 +38,21 @@ from typing import Any
 DEFAULT_ALLOWED_HOSTS = "localhost,127.0.0.1,[::1],testserver"
 DEFAULT_SYNTHESIS_QUEUE_MAX = 8
 DEFAULT_SYNTHESIS_MAX_BODY_BYTES = 1024 * 1024
+#: Header a non-browser client uses when ``XIANGHUA_API_TOKEN`` is configured.
+API_TOKEN_HEADER = "x-xianghua-token"
+#: Cookie the desktop shell plants by opening ``/?t=<token>`` (see backend.app).
+API_TOKEN_COOKIE = "t"
+#: Methods that never change state, so the per-launch token does not gate them.
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def configured_api_token() -> str:
+    """The per-launch token the desktop shell injected, or "" (auth disabled).
+
+    Empty means "no change from the historical behaviour": development servers
+    and ordinary browser use keep working with no headers at all.
+    """
+    return (os.environ.get("XIANGHUA_API_TOKEN") or "").strip()
 
 
 def _env_int(name: str, default: int, floor: int = 1) -> int:
@@ -148,16 +164,71 @@ class RequestGuardMiddleware:
         if not token:
             return 401, "缺少或错误的 API Key，请携带 Authorization: Bearer <key>。", "UNAUTHORIZED"
         if registry is not None:
-            record = registry.authenticate(token)
-            if record is None:
-                return 401, "API Key 无效。", "UNAUTHORIZED"
-            ok, reason = registry.check_and_count(str(record.get("key_id") or ""))
+            from backend.services.api_keys import ApiKeyError
+
+            try:
+                record = registry.authenticate(token)
+                if record is None:
+                    return 401, "API Key 无效。", "UNAUTHORIZED"
+                ok, reason = registry.check_and_count(str(record.get("key_id") or ""))
+            except ApiKeyError as exc:
+                # The registry file is locked/corrupt: fail closed with 503 rather
+                # than 401 (which would tell every tenant their key is wrong).
+                return 503, f"API Key 注册表暂时不可用：{exc}", "API_KEY_REGISTRY_UNAVAILABLE"
             if not ok:
                 return 429, reason, "RATE_LIMITED"
             return None
         if token != single_key:
             return 401, "缺少或错误的 API Key，请携带 Authorization: Bearer <key>。", "UNAUTHORIZED"
         return None
+
+    @staticmethod
+    def _cookie_token(cookie_header: str | None) -> str:
+        """Value of the ``t`` cookie, or "" when absent."""
+        for part in str(cookie_header or "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name.strip() == API_TOKEN_COOKIE:
+                return value.strip()
+        return ""
+
+    @staticmethod
+    def _same_origin_browser_request(header: Any) -> bool:
+        """A same-origin browser fetch of our own WebUI (not a foreign page, not curl).
+
+        ``Origin`` is only sent by browsers on non-GET requests, and
+        ``Sec-Fetch-Site: same-origin`` cannot be forged by a web page, so this
+        pair distinguishes "the app's own UI" from any other local process. A
+        foreign origin was already rejected by the guard above.
+        """
+        origin = str(header("origin") or "").strip()
+        site = str(header("sec-fetch-site") or "").strip().lower()
+        return bool(origin) and site == "same-origin"
+
+    @classmethod
+    def _api_token_verdict(cls, scope: dict[str, Any], header: Any) -> tuple[int, str, str] | None:
+        """``None`` when the request may pass; otherwise (403, detail, code).
+
+        Disabled entirely unless ``XIANGHUA_API_TOKEN`` is set, and only for
+        state-changing methods: the shell's readiness probe (``GET
+        /api/overview``) and every read-only endpoint stay reachable.
+        """
+        expected = configured_api_token()
+        if not expected:
+            return None
+        if str(scope.get("method") or "").upper() in _SAFE_METHODS:
+            return None
+        if cls._same_origin_browser_request(header):
+            return None
+        token = str(header(API_TOKEN_HEADER) or "").strip() or cls._cookie_token(
+            header("cookie")
+        )
+        if token and hmac.compare_digest(token, expected):
+            return None
+        return (
+            403,
+            "本机 API 需要访问令牌：请从应用入口打开，或携带 X-XiangHua-Token 头。",
+            "API_TOKEN_REQUIRED",
+        )
 
     @staticmethod
     def _synthesis_flood_blocked(scope: dict[str, Any], headers: list[tuple[bytes, bytes]]) -> tuple[int, str, str] | None:
@@ -208,6 +279,12 @@ class RequestGuardMiddleware:
             return
         if not self._origin_allowed(header("origin")):
             await self._reject(send, 403, "不允许的跨源请求。", "FORBIDDEN_ORIGIN")
+            return
+        # Per-launch token (desktop shell). No-op when XIANGHUA_API_TOKEN is unset.
+        token_verdict = self._api_token_verdict(scope, header)
+        if token_verdict is not None:
+            status, detail, code = token_verdict
+            await self._reject(send, status, detail, code)
             return
         if path.startswith("/v1/"):
             verdict = self._api_key_verdict(headers)

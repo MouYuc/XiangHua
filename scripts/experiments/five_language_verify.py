@@ -101,8 +101,14 @@ def strip_language_tag(text: str) -> tuple[str, str | None]:
     return cleaned.strip(), detected
 
 
-def _sensevoice_snapshot() -> Path:
-    """Locate the downloaded SenseVoiceSmall snapshot under the WebUI model cache."""
+def _sensevoice_snapshot() -> Path | None:
+    """本地已下载的 SenseVoiceSmall 快照目录；没有则返回 None。
+
+    引导页把模型直接落在 ``snapshots/master``，所以这里取 snapshots 下任意
+    子目录；不存在（或目录为空）一律 None——**绝不静默回落到联网下载**：
+    读回判定挂在合成请求路径上，0.9GB 的隐式下载会把请求卡死（2026-12-01
+    安装形态审计）。
+    """
     home = (os.environ.get("XIANGHUA_HOME") or "").strip()
     base = Path(home).expanduser() if home else REPO_ROOT
     root = base / ".guangpu_webui" / "models" / "models" / "iic--SenseVoiceSmall" / "snapshots"
@@ -110,21 +116,41 @@ def _sensevoice_snapshot() -> Path:
         candidates = sorted(path for path in root.iterdir() if path.is_dir())
         if candidates:
             return candidates[-1]
-    return root
+    return None
 
 
 class LanguageIdentifier:
     """SenseVoiceSmall wrapper: language identity plus a transcript in one pass."""
 
-    def __init__(self, model_dir: str | Path | None = None, device: str | None = None) -> None:
+    def __init__(self, model_dir: str | Path | None = None, device: str | None = None,
+                 allow_download: bool | None = None) -> None:
+        # 先定 model_ref 再 import torch/funasr：本地模型缺失要立刻给出可行动
+        # 报错，而不是先扛一遍重依赖再挂（也让测试可以不装 torch 跑到这里）。
+        if model_dir:
+            model_ref: str = str(model_dir)
+        else:
+            snapshot = _sensevoice_snapshot()
+            if snapshot is not None:
+                model_ref = str(snapshot)
+            else:
+                allowed = (
+                    (os.environ.get("XIANGHUA_ALLOW_MODEL_DOWNLOAD", "").strip() == "1")
+                    if allow_download is None else allow_download
+                )
+                if not allowed:
+                    home = (os.environ.get("XIANGHUA_HOME") or "").strip()
+                    base = Path(home).expanduser() if home else REPO_ROOT
+                    expected = base / ".guangpu_webui" / "models" / "models" / "iic--SenseVoiceSmall"
+                    raise FileNotFoundError(
+                        "SenseVoiceSmall 本地模型未找到："f"{expected}。"
+                        "请先在引导页下载「SenseVoiceSmall（读回判定）」，"
+                        "或设置 XIANGHUA_ALLOW_MODEL_DOWNLOAD=1 允许联网自动下载。"
+                    )
+                model_ref = "iic/SenseVoiceSmall"
         import torch
         from funasr import AutoModel
 
-        settings = {"disable_update": True}
-        if model_dir:
-            settings["model"] = str(model_dir)
-        else:
-            settings["model"] = str(_sensevoice_snapshot()) if _sensevoice_snapshot().is_dir() else "iic/SenseVoiceSmall"
+        settings = {"disable_update": True, "model": model_ref}
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.model = AutoModel(**settings, device=self.device)
 

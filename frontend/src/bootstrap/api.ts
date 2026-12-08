@@ -29,6 +29,7 @@ export async function fetchStatus(): Promise<BootstrapStatus> {
     deps: body.deps ?? { missing: [], stage: 'idle', lines: [], error: null },
     assets: body.assets ?? [],
     backend: body.backend ?? { ready: false, port: null },
+    agg: body.agg,
   }
 }
 
@@ -59,6 +60,19 @@ export async function downloadAsset(key: string): Promise<AssetStatus | null> {
   return (body as AssetStatus | null)
 }
 
+/** 一键全部下载：所有「待下载/上次失败」资产并发开跑（各资产独立线程）。 */
+export async function downloadAll(): Promise<{ ok: boolean; started: string[]; skipped: string[] } | null> {
+  const r = await fetch('/api/bootstrap/assets/download_all', { method: 'POST' })
+  await assertOk(r, '全部下载')
+  const body = (await r.json().catch(() => null)) as
+    | ({ ok?: boolean; started?: string[]; skipped?: string[] } & Record<string, unknown>)
+    | null
+  if (body && body.ok === false) {
+    throw new Error(`全部下载被拒：${(body as { error?: string }).error ?? '未知原因'}`)
+  }
+  return (body as { ok: boolean; started: string[]; skipped: string[] } | null)
+}
+
 /** 拉起真后端：POST /api/bootstrap/enter → { url }。壳负责开新窗口。 */
 export async function enterBackend(): Promise<EnterResult> {
   const r = await fetch('/api/bootstrap/enter', { method: 'POST' })
@@ -68,4 +82,20 @@ export async function enterBackend(): Promise<EnterResult> {
     throw new Error('进入像话失败：后端未返回 url')
   }
   return { url: body.url }
+}
+
+/**
+ * 人工「重试启动后端」：POST /api/bootstrap/backend/retry。
+ * 后端连崩到上限后自动重试会停（防拉起风暴），这是唯一的恢复入口。
+ */
+export async function retryBackend(): Promise<{ ready: boolean; port: number | null; error?: string }> {
+  const r = await fetch('/api/bootstrap/backend/retry', { method: 'POST' })
+  await assertOk(r, '重试启动后端')
+  const body = (await r.json().catch(() => null)) as
+    | { ok?: boolean; error?: string; ready?: boolean; port?: number | null }
+    | null
+  if (body && body.ok === false) {
+    throw new Error(`重试启动后端失败：${body.error ?? '未知原因'}`)
+  }
+  return { ready: Boolean(body?.ready), port: body?.port ?? null, error: body?.error }
 }

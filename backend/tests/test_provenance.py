@@ -39,6 +39,76 @@ class ServerKeyTests(unittest.TestCase):
             )
             self.assertEqual(provenance.get_or_create_server_key(key_path), first)
 
+    def test_locked_key_file_raises_and_is_never_rotated(self) -> None:
+        """瞬时读失败（WinError 32/5）绝不能重建密钥。
+
+        重放审计用例：杀毒/备份工具短暂独占 provenance.key 时，旧代码把
+        「读不到」当成「密钥损坏」，生成新密钥并覆盖，导致该机器上**所有**
+        历史音频的溯源凭据永久失效，界面还谎报「文件可能已被修改」。
+        """
+        with TemporaryDirectory() as tmp:
+            key_path = Path(tmp) / "provenance.key"
+            original_key = provenance.get_or_create_server_key(key_path)
+            original_text = key_path.read_text(encoding="utf-8")
+
+            reader = Path.read_text
+
+            def failing(self, *args, **kwargs):
+                if self.name == "provenance.key":
+                    raise PermissionError(13, "另一个程序正在使用此文件，进程无法访问。")
+                return reader(self, *args, **kwargs)
+
+            with patch.object(Path, "read_text", failing):
+                with self.assertRaises(provenance.ProvenanceKeyError):
+                    provenance.get_or_create_server_key(key_path)
+                # 校验路径只报告"密钥不可用"，不得指控文件被篡改
+                audio = Path(tmp) / "line.wav"
+                _write_sine(audio)
+                result = provenance.verify_provenance(audio)
+            self.assertFalse(result["valid"])
+            self.assertEqual(key_path.read_text(encoding="utf-8"), original_text)
+            self.assertEqual(provenance.get_or_create_server_key(key_path), original_key)
+
+    def test_corrupt_key_is_quarantined_before_being_replaced(self) -> None:
+        with TemporaryDirectory() as tmp:
+            key_path = Path(tmp) / "provenance.key"
+            key_path.write_text("not-hex-at-all", encoding="utf-8")
+            key = provenance.get_or_create_server_key(key_path)
+            self.assertEqual(len(key), 32)
+            backups = list(Path(tmp).glob("provenance.key.corrupt-*"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_text(encoding="utf-8"), "not-hex-at-all")
+            self.assertEqual(bytes.fromhex(key_path.read_text(encoding="utf-8").strip()), key)
+
+    def test_concurrent_first_use_converges_on_one_key(self) -> None:
+        """O_EXCL：两个线程同时首次取密钥，不能各生成一把再互相覆盖。"""
+        import threading
+
+        with TemporaryDirectory() as tmp:
+            key_path = Path(tmp) / "provenance.key"
+            results: list[bytes] = []
+            errors: list[BaseException] = []
+            barrier = threading.Barrier(8)
+
+            def worker() -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    results.append(provenance.get_or_create_server_key(key_path))
+                except BaseException as exc:  # pragma: no cover - surfaced below
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker) for _ in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 8)
+            self.assertEqual(len(set(results)), 1)
+            self.assertEqual(
+                bytes.fromhex(key_path.read_text(encoding="utf-8").strip()), results[0]
+            )
+
 
 class ProvenanceRoundtripTests(unittest.TestCase):
     def setUp(self) -> None:

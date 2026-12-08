@@ -42,10 +42,23 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 GPT_SOVITS_ROOT = REPO_ROOT / "GPT-SoVITS"
-ERES2NET_DIR = GPT_SOVITS_ROOT / "GPT_SoVITS" / "eres2net"
 DEFAULT_CHECKPOINT = (
     GPT_SOVITS_ROOT / "GPT_SoVITS" / "pretrained_models" / "sv" / "pretrained_eres2netv2w24s4ep4.ckpt"
 )
+
+# 架构目录必须**跟随 checkpoint 所在的 GPT_SoVITS 树**，而不是写死仓库布局：
+# checkpoint 布局固定为 ``GPT_SoVITS/pretrained_models/sv/*.ckpt``，其
+# ``parents[2]`` 即 ``GPT_SoVITS`` 目录。安装形态的引擎根在数据根
+# （``%LOCALAPPDATA%\XiangHua\GPT-SoVITS``），写死 ``REPO_ROOT/GPT-SoVITS`` 会在
+# 空白机/异目录安装上直接挂掉（2026-12-01 现场：ERes2NetV2 目录不存在）。
+
+
+def eres2net_dir_for(checkpoint: Path) -> Path:
+    """说话人验证 checkpoint → 同一 GPT_SoVITS 树下的架构目录 ``eres2net``。"""
+    return checkpoint.resolve().parents[2] / "eres2net"
+
+
+ERES2NET_DIR = eres2net_dir_for(DEFAULT_CHECKPOINT)
 
 # The model is trained on 16 kHz Kaldi filterbanks with dithering disabled, so the
 # features must be built the same way or the embedding drifts.
@@ -54,18 +67,19 @@ NUM_MEL_BINS = 80
 
 
 @lru_cache(maxsize=1)
-def _load_architecture():
+def _load_architecture(directory: Path):
     """Import ``ERes2NetV2`` and its Kaldi feature helper from the vendored tree.
 
     Imported by file path rather than by package name because the vendored modules
     import each other flatly (``import pooling_layers``), so the directory itself has
-    to be on ``sys.path``.
+    to be on ``sys.path``. ``directory`` follows the checkpoint's engine tree so the
+    same call works in the repo layout and in the installed app.
     """
-    directory = str(ERES2NET_DIR)
-    if not Path(directory).is_dir():
-        raise FileNotFoundError(f"ERes2NetV2 目录不存在：{directory}")
-    if directory not in sys.path:
-        sys.path.insert(0, directory)
+    resolved = str(directory)
+    if not Path(resolved).is_dir():
+        raise FileNotFoundError(f"ERes2NetV2 目录不存在：{resolved}")
+    if resolved not in sys.path:
+        sys.path.insert(0, resolved)
 
     import kaldi as Kaldi
     from ERes2NetV2 import ERes2NetV2
@@ -79,10 +93,10 @@ class SpeakerEmbedder:
     def __init__(self, checkpoint: str | Path | None = None, device: str | None = None) -> None:
         import torch
 
-        path = Path(checkpoint) if checkpoint else DEFAULT_CHECKPOINT
+        path = Path(checkpoint).resolve() if checkpoint else DEFAULT_CHECKPOINT
         if not path.is_file():
             raise FileNotFoundError(f"说话人验证模型不存在：{path}")
-        ERes2NetV2, self.kaldi = _load_architecture()
+        ERes2NetV2, self.kaldi = _load_architecture(eres2net_dir_for(path))
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         state = torch.load(str(path), map_location="cpu", weights_only=False)
         model = ERes2NetV2(baseWidth=24, scale=4, expansion=4)

@@ -22,6 +22,7 @@ streaming platforms and does not attempt to clone an unlicensed voice.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -151,6 +152,50 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+#: ``session.json`` -> (mtime_ns, size, summary row). See ``list_sessions``.
+_SUMMARY_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+_SUMMARY_CACHE_LOCK = threading.Lock()
+_SUMMARY_CACHE_MAX = 512
+
+
+def _session_summary(path: Path) -> dict[str, Any] | None:
+    """Small, cacheable summary of one ``session.json`` (``None`` when unreadable)."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    key = str(path)
+    signature = (stat.st_mtime_ns, stat.st_size)
+    with _SUMMARY_CACHE_LOCK:
+        cached = _SUMMARY_CACHE.get(key)
+    if cached is not None and cached[0] == signature[0] and cached[1] == signature[1]:
+        return cached[2]
+    try:
+        session = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(session, dict):
+        return None
+    row = {
+        "session_id": session.get("session_id", path.parent.name),
+        "name": session.get("name", ""),
+        "created_at": session.get("created_at", ""),
+        "updated_at": session.get("updated_at", ""),
+        "language": session.get("language", "zh"),
+        "source": session.get("source"),
+        "job": session.get("job", {}),
+        "speaker_count": len(session.get("speakers") or []),
+        "segment_count": len(session.get("segments") or []),
+        "selected_speaker": session.get("selected_speaker", ""),
+        "dataset": session.get("dataset"),
+    }
+    with _SUMMARY_CACHE_LOCK:
+        if len(_SUMMARY_CACHE) > _SUMMARY_CACHE_MAX:
+            _SUMMARY_CACHE.clear()
+        _SUMMARY_CACHE[key] = (signature[0], signature[1], copy.deepcopy(row))
+    return row
 
 
 #: Ceiling for one ffprobe/ffmpeg invocation. A 2 GiB upload decodes in well
@@ -361,27 +406,20 @@ class MediaSessionStore:
         return payload
 
     def list_sessions(self) -> list[dict[str, Any]]:
+        """Summaries of every upload session, newest first.
+
+        Only the small summary fields are returned, but the parser still had to read
+        and ``json.loads`` the *whole* ``session.json`` — with thousands of slices and
+        their QC metrics that is megabytes per session, and the task centre polls
+        this every 2–5 seconds. Results are memoised per (mtime, size): any write to
+        the file (progress tick, status change) invalidates it, so the payload is
+        always current while a steady-state session costs nothing to list.
+        """
         rows: list[dict[str, Any]] = []
         for path in sorted(self.base.glob("*/session.json")):
-            try:
-                session = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            rows.append(
-                {
-                    "session_id": session.get("session_id", path.parent.name),
-                    "name": session.get("name", ""),
-                    "created_at": session.get("created_at", ""),
-                    "updated_at": session.get("updated_at", ""),
-                    "language": session.get("language", "zh"),
-                    "source": session.get("source"),
-                    "job": session.get("job", {}),
-                    "speaker_count": len(session.get("speakers") or []),
-                    "segment_count": len(session.get("segments") or []),
-                    "selected_speaker": session.get("selected_speaker", ""),
-                    "dataset": session.get("dataset"),
-                }
-            )
+            row = _session_summary(path)
+            if row is not None:
+                rows.append(copy.deepcopy(row))
         rows.sort(key=lambda row: row.get("updated_at") or "", reverse=True)
         return rows
 
@@ -1001,6 +1039,58 @@ class MediaSessionStore:
         self.patch(session_id, request_cancel)
         return {"cancelled": True, "reason": "任务已标记为取消；GPU 在当前调用返回后释放。"}
 
+    def recover_interrupted_sessions(self) -> int:
+        """Mark sessions whose worker thread died with the process as failed.
+
+        A ``session.json`` left in ``uploading`` (transcode interrupted) or ``running``
+        (analysis interrupted) describes work that nobody is doing any more. Left
+        alone it blocks the session forever: 分析 answers 「媒体仍在转码中」 /
+        「这个会话已经在分析中」 for a thread that will never finish. The live
+        registry is consulted so a genuinely running analysis is never touched.
+        Returns the number of sessions recovered.
+        """
+        from backend.services.media_analysis import _ACTIVE_ANALYSES, _ANALYSIS_LOCK
+
+        recovered = 0
+        for row in self.list_sessions():
+            session_id = str(row.get("session_id") or "")
+            job = row.get("job") if isinstance(row.get("job"), dict) else {}
+            status = str(job.get("status") or "").strip().lower()
+            if status not in {"uploading", "running"}:
+                continue
+            if status == "running":
+                with _ANALYSIS_LOCK:
+                    if session_id in _ACTIVE_ANALYSES:
+                        continue
+                note = "分析被中断，请重新开始分析。"
+            else:
+                note = "转码被中断，请重新上传。"
+
+            def _apply(fresh: dict[str, Any], status: str = status, note: str = note) -> dict[str, Any] | None:
+                current = fresh.get("job") if isinstance(fresh.get("job"), dict) else {}
+                if str(current.get("status") or "").strip().lower() != status:
+                    return None  # raced with a real worker / another recovery: leave it
+                fresh["job"] = {
+                    **current,
+                    "status": "fail",
+                    "stage": "已中断",
+                    "progress": 0.0,
+                    "message": note,
+                    "error": note,
+                    "cancel_requested": False,
+                }
+                return fresh
+
+            try:
+                self.patch(session_id, _apply)
+            except (MediaIngestError, OSError) as exc:
+                logger.warning("恢复中断的采集会话 %s 失败：%s", session_id, exc)
+                continue
+            recovered += 1
+        if recovered:
+            logger.warning("启动恢复：%s 个采集会话的上传/分析被中断，已标记失败。", recovered)
+        return recovered
+
     def select_speaker(self, session_id: str, speaker_id: str) -> dict[str, Any]:
         session = self.load(session_id)
         available = {row.get("speaker_id") for row in session.get("speakers") or []}
@@ -1021,3 +1111,32 @@ class MediaSessionStore:
         audio, rate = sf.read(str(self._absolute(session_id, source["export_audio"])), dtype="float32", always_2d=True)
         mono = audio.mean(axis=1) if audio.shape[1] > 1 else audio[:, 0]
         return np.ascontiguousarray(mono, dtype=np.float32), int(rate)
+
+
+# ------------------------------------------------------------ 启动恢复 ----
+def recover_interrupted() -> int:
+    """Recover media sessions interrupted by a backend restart.
+
+    Called once from the app lifespan. Uses the configured GPT-SoVITS root, and is
+    best-effort: an unconfigured/missing data root or an unreadable session must
+    never stop the API from starting. Returns the number of sessions recovered.
+    """
+    from backend.services import core
+
+    try:
+        config = core.load_config() or {}
+    except Exception as exc:  # pragma: no cover - config failure must not block startup
+        logger.warning("读取配置失败，跳过采集会话恢复：%s", exc)
+        return 0
+    root = str(config.get("gpt_sovits_root") or "").strip()
+    if not root:
+        return 0
+    base = Path(root).expanduser() / MEDIA_ROOT_REL
+    if not base.is_dir():
+        return 0
+    try:
+        return MediaSessionStore(root).recover_interrupted_sessions()
+    except Exception as exc:  # pragma: no cover - startup must survive a broken root
+        logger.warning("采集会话恢复失败（忽略）：%s", exc)
+        return 0
+

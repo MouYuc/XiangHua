@@ -48,7 +48,11 @@ def collect_training(registry: Any) -> list[dict[str, Any]]:
         step_state = steps.get(step) if isinstance(steps.get(step), dict) else {}
         records.append(_training_record(job_id, step, step_state, running_job=entry))
 
-    latest = _latest_training_step(steps, order)
+    latest = _latest_training_step(
+        steps,
+        order,
+        pending=_text(getattr(train_backend, "ST_PENDING", "pending")).lower() or "pending",
+    )
     if latest is not None:
         step, step_state = latest
         # A running job already produced a record above; do not list the
@@ -61,11 +65,18 @@ def collect_training(registry: Any) -> list[dict[str, Any]]:
 
 
 def _latest_training_step(
-    steps: dict[str, Any], order: dict[str, int]
+    steps: dict[str, Any], order: dict[str, int], *, pending: str = "pending"
 ) -> tuple[str, dict[str, Any]] | None:
     latest: tuple[tuple[int, str, int], str, dict[str, Any]] | None = None
     for step, step_state in steps.items():
         if not isinstance(step_state, dict):
+            continue
+        # ``pending`` = never started, not a task. ``normalize_status`` maps
+        # pending onto ``queued``, so a freshly installed app — whose state file
+        # does not exist yet and therefore reads back as ``default_state()`` with
+        # all five steps pending — used to be listed as a running "模型训练
+        # 排队中" job while no process held the GPU. Skip it before normalising.
+        if _text(step_state.get("status")).lower() == pending:
             continue
         status = normalize_status(step_state.get("status"), kind=KIND_TRAINING)
         if status == STATUS_UNKNOWN:

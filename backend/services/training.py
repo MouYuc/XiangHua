@@ -18,6 +18,7 @@
 
 import ast
 import json
+import logging
 import os
 import re
 import shutil
@@ -30,24 +31,38 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 
+from backend.infra import jsonstore
+from backend.infra.atomic import atomic_write_json
 from backend.infra.gpu import GPU_ARBITER
+from backend.infra.logging import get_logger
 from backend.infra.paths import (
-    CONFIG_DIR,
+    CONFIG_DIR,  # noqa: F401 - re-exported for the ``tools/train.py`` compatibility shim
     TRAIN_CHECKPOINT_FILE,
     TRAIN_LOGS_DIR,
     TRAIN_RUNS_DIR,
     TRAIN_STATE_FILE,
 )
+from backend.services import memory_governor
+
+logger = get_logger("xianghua.training")
 
 # 程序根（scripts/patches 等随包代码在这里）；数据根（.guangpu_webui 等）走
 # backend.infra.paths 的 XIANGHUA_HOME 常量，不再本地重复推导（A1）。
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # 步骤状态
-ST_PENDING = "pending"   # 待办
-ST_RUNNING = "running"   # 进行中
-ST_DONE = "done"         # 完成
-ST_FAIL = "fail"         # 失败（详见日志）
+ST_PENDING = "pending"     # 待办
+ST_RUNNING = "running"     # 进行中
+ST_DONE = "done"           # 完成
+ST_FAIL = "fail"           # 失败（详见日志）
+ST_CANCELLED = "cancelled"  # 用户主动取消（不是故障，不显示"训练失败"）
+
+#: ``train_state.json`` 的每次读-改-写都在这把锁里完成。训练日志每解析出一行进度
+#: 就更新一次状态，而训练页同时在轮询它：没有锁时后写者会覆盖先写者（丢整个任务
+#: 记录），读到"先截断后写"的中间态还会被当成默认值写回去（训练全部归零）。
+_STATE_LOCK = threading.RLock()
+#: Same story for ``train_checkpoints.json``.
+_CHECKPOINT_LOCK = threading.RLock()
 
 STEPS = ["slice", "asr", "correct", "feat", "train"]
 STEP_TITLES = {
@@ -99,18 +114,29 @@ def list_metrics(job_id: str) -> list[dict]:
 
 
 def save_checkpoint_entries(job_id: str, entry: dict) -> None:
-    """保存一个 checkpoint 元数据记录；旧文件保留，UI 排序按写入顺序。"""
+    """保存一个 checkpoint 元数据记录；旧文件保留，UI 排序按写入顺序。
+
+    与 ``train_state.json`` 同规则：整文件读-改-写在锁内完成、原子落盘。文件损坏时
+    保留原文件并放弃这次追加，绝不用一条新记录覆盖掉历史（旧实现直接
+    ``write_text`` 一个从空 dict 重建的 payload，损坏一次就全丢）。
+    """
     if not job_id or not isinstance(entry, dict):
         return
-    try:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        data = json.loads(TRAIN_CHECKPOINT_FILE.read_text(encoding="utf-8")) if TRAIN_CHECKPOINT_FILE.is_file() else {}
-        rows = data.get("entries", [])
+    with _CHECKPOINT_LOCK:
+        rows: list[dict] = []
+        if TRAIN_CHECKPOINT_FILE.is_file():
+            try:
+                data = json.loads(TRAIN_CHECKPOINT_FILE.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                logger.error("训练 checkpoint 记录不可解析，已放弃写入以保留原文件：%s", exc)
+                return
+            if isinstance(data, dict) and isinstance(data.get("entries"), list):
+                rows = [row for row in data["entries"] if isinstance(row, dict)]
         rows.append({"job_id": job_id, **entry})
-        data["entries"] = rows
-        TRAIN_CHECKPOINT_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    except (OSError, ValueError):
-        pass
+        try:
+            atomic_write_json(TRAIN_CHECKPOINT_FILE, {"entries": rows})
+        except OSError as exc:  # pragma: no cover - disk failure is not fatal
+            logger.error("训练 checkpoint 记录写入失败：%s", exc)
 
 
 def list_checkpoint_entries() -> list[dict]:
@@ -273,44 +299,153 @@ def parse_training_progress(text, stage="", epochs=0, initial=None):
     return progress
 
 
+def _state_store() -> jsonstore.JsonStore:
+    """Store bound to the *current* ``TRAIN_STATE_FILE`` (built per call on purpose).
+
+    Tests and the environment repoint the path constant at runtime, and
+    ``JsonStore``'s lock registry is keyed by path, so a fresh instance still shares
+    the lock with every other writer. ``expose_version=False`` keeps the legacy
+    on-disk shape (no ``schema_version`` key), so nothing downstream changes.
+    """
+    return jsonstore.JsonStore(TRAIN_STATE_FILE, default=default_state, expose_version=False)
+
+
+def _read_state_strict() -> dict:
+    """Current payload; raises ``StoreCorruptError`` when the file exists but is unreadable."""
+    payload = _state_store().read()
+    return payload if isinstance(payload, dict) else default_state()
+
+
+def _normalize_state(data: dict) -> dict:
+    """Overlay a stored payload onto :func:`default_state` (fills every missing step)."""
+    st = default_state()
+    st.update({k: v for k, v in data.items() if k in st})
+    for s in STEPS:
+        base = default_state()["steps"][s]
+        current = st["steps"].get(s)
+        if not isinstance(current, dict):
+            current = {}
+        merged = dict(base)
+        merged.update(current)
+        progress = dict(base["progress"])
+        if isinstance(current.get("progress"), dict):
+            progress.update(current["progress"])
+        merged["progress"] = progress
+        st["steps"][s] = merged
+    return st
+
+
 def load_state():
+    """Read-only view of the training state (always returns a complete payload).
+
+    A corrupt file is *preserved* by the store and reported, never silently
+    rewritten from defaults — the writers below refuse to touch it (see
+    :func:`_mutate_state`).
+    """
     try:
-        data = json.loads(TRAIN_STATE_FILE.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            st = default_state()
-            st.update({k: v for k, v in data.items() if k in st})
-            for s in STEPS:
-                base = default_state()["steps"][s]
-                current = st["steps"].get(s)
-                if not isinstance(current, dict):
-                    current = {}
-                merged = dict(base)
-                merged.update(current)
-                progress = dict(base["progress"])
-                if isinstance(current.get("progress"), dict):
-                    progress.update(current["progress"])
-                merged["progress"] = progress
-                st["steps"][s] = merged
-            return st
-    except (OSError, ValueError):
-        pass
-    return default_state()
+        return _normalize_state(_read_state_strict())
+    except jsonstore.StoreCorruptError as exc:
+        logger.error("训练状态文件不可解析，本次按默认值显示（原文件已备份保留）：%s", exc)
+        return default_state()
+
+
+def _write_state_locked(state: dict) -> None:
+    """Persist ``state`` atomically; caller must hold ``_STATE_LOCK``."""
+    try:
+        _state_store().write(state)
+    except OSError as exc:  # pragma: no cover - disk failure is not fatal
+        logger.error("训练状态写入失败：%s", exc)
 
 
 def save_state(state):
-    try:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        TRAIN_STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    except OSError:
-        pass
+    """Persist a full state payload atomically (readers never see a torn file)."""
+    with _STATE_LOCK:
+        _write_state_locked(state)
+
+
+def _mutate_state(mutator):
+    """Locked read-modify-write of ``train_state.json``.
+
+    ``mutator`` receives the current (complete) payload and returns the new one, or
+    ``None`` for "nothing to change". A file that cannot be parsed is **never**
+    replaced by a default payload built from a partial read — that is how a
+    transient read failure used to wipe every step back to "待办".
+    """
+    with _STATE_LOCK:
+        try:
+            current = _normalize_state(_read_state_strict())
+        except jsonstore.StoreCorruptError as exc:
+            logger.error("训练状态文件不可解析，已拒绝写入以保留原文件：%s", exc)
+            return None
+        updated = mutator(current)
+        if updated is None:
+            return current
+        _write_state_locked(updated)
+        return updated
 
 
 def _update_step(step, **fields):
-    """读-改-写训练状态里某个步骤的字段（线程安全足够：GIL + 小文件）。"""
-    state = load_state()
-    state["steps"].setdefault(step, default_state()["steps"][step]).update(fields)
-    save_state(state)
-    return state
+    """Locked read-modify-write of one step's fields."""
+    def _apply(state: dict) -> dict:
+        state["steps"].setdefault(step, _step_template(step)).update(fields)
+        return state
+
+    updated = _mutate_state(_apply)
+    return _normalize_state(updated) if updated is not None else load_state()
+
+
+def _step_template(step: str) -> dict:
+    """Default record for one step; tolerates non-training steps such as ``deps``."""
+    template = default_state()["steps"].get(step)
+    if template is not None:
+        return template
+    return {
+        "status": ST_PENDING,
+        "title": step,
+        "log": "",
+        "started": "",
+        "ended": "",
+        "rc": None,
+        "progress": default_progress(),
+    }
+
+
+def recover_interrupted_steps() -> int:
+    """Mark steps that claim to be running while nobody owns them as failed.
+
+    Called once from the app lifespan. Without it, a ``train_state.json`` written by
+    a backend that was closed (or killed) mid-training keeps the training page in
+    「训练进行中」 forever: the only button is 停止训练, which can never succeed
+    because ``running_jobs()`` is empty, and 「开始训练」 stays hidden. Returns the
+    number of steps recovered.
+    """
+    active = {
+        str(entry.get("step") or "")
+        for entry in (running_jobs() or [])
+        if isinstance(entry, dict)
+    }
+    recovered = 0
+
+    def _apply(state: dict) -> dict | None:
+        nonlocal recovered
+        for step in STEPS:
+            entry = state["steps"].get(step)
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("status") or "").strip().lower() != ST_RUNNING:
+                continue
+            if step in active:
+                continue
+            entry["status"] = ST_FAIL
+            entry["note"] = "服务重启，任务中断。"
+            entry["ended"] = _now()
+            recovered += 1
+        return state if recovered else None
+
+    _mutate_state(_apply)
+    if recovered:
+        logger.warning("启动恢复：%s 个训练步骤标记为中断失败。", recovered)
+    return recovered
 
 
 def step_status(step):
@@ -364,6 +499,41 @@ def _record_progress(step, stage, text, progress_meta):
         append_metrics(last_job_id(), parsed)
 
 
+def _raise_progress_floor(step: str, percent: float) -> None:
+    """Give a step a visible bar from "how many sub-commands already finished".
+
+    ``slice``/``asr``/``feat`` emit no parseable per-batch progress (their four
+    prepare scripts are opaque), so the task centre used to show 进行中 0% for
+    minutes on end. The command index is the honest signal; only ever raise the
+    value so a richer source (the train step's log parser) is never overridden
+    downwards.
+    """
+    target = round(max(0.0, min(100.0, float(percent))), 2)
+
+    def _apply(state: dict) -> dict | None:
+        entry = state["steps"].setdefault(step, _step_template(step))
+        progress = entry.get("progress")
+        if not isinstance(progress, dict):
+            progress = default_progress()
+        try:
+            current = float(progress.get("overall_percent") or 0.0)
+        except (TypeError, ValueError):
+            current = 0.0
+        if current >= target:
+            return None
+        entry["progress"] = {**progress, "overall_percent": target, "global_percent": target}
+        return state
+
+    _mutate_state(_apply)
+
+
+def _job_cancel_event(job_id: str):
+    """The cancel event of a live job, or ``None`` when the job is unknown/finished."""
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+    return job.get("cancel") if job else None
+
+
 def start_job(step, title, cmds, pre=None, progress_meta=None):
     """启动一个后台训练任务。
 
@@ -374,8 +544,11 @@ def start_job(step, title, cmds, pre=None, progress_meta=None):
     """
     job_id = _new_job_id(step)
     log = TRAIN_LOGS_DIR / f"{job_id}.log"
+    cancel = threading.Event()
     with _JOBS_LOCK:
-        _JOBS[job_id] = {"proc": None, "thread": None, "log": log, "step": step, "title": title}
+        _JOBS[job_id] = {
+            "proc": None, "thread": None, "log": log, "step": step, "title": title, "cancel": cancel,
+        }
         _LAST_JOB_ID["id"] = job_id
 
     _update_step(
@@ -391,12 +564,23 @@ def start_job(step, title, cmds, pre=None, progress_meta=None):
 
     def _run():
         rc = 0
+        status = ST_FAIL
         try:
             # 训练及其前置步骤（Whisper 识别、特征提取）都可能占用 GPU，且一跑
             # 就是几十分钟到数小时。整个 _run 持有租约、无超时排队：任务本身会
             # 上报进度，不能因为前面有长任务就把它判失败。训练子进程仍在本进程
             # 之外，租约只负责协调同进程内的 WebUI 任务。
             with GPU_ARBITER.lease("training", job_id=job_id, label=title, timeout=None):
+                if cancel.is_set():
+                    # 等租约期间被取消：拿到卡后不要做任何事，直接收尾写 cancelled。
+                    status = ST_CANCELLED
+                    return
+                # 内存治理②：训练要独占内存/显存，推理常驻（引擎+读回+转写）在
+                # 训练会话开始时卸载、结束后重新预热。治理失败不阻断训练。
+                try:
+                    memory_governor.prepare_for_training()
+                except Exception as gov_exc:
+                    logging.getLogger(__name__).warning("训练前内存卸载失败：%s", gov_exc)
                 TRAIN_LOGS_DIR.mkdir(parents=True, exist_ok=True)
                 with open(log, "wb") as f:
                     if pre is not None:
@@ -405,8 +589,15 @@ def start_job(step, title, cmds, pre=None, progress_meta=None):
                         except Exception as exc:
                             f.write(f"[准备失败] {exc}\n".encode("utf-8", "replace"))
                             rc = 1
-                    if rc == 0:
-                        for cmd, cwd, env in cmds:
+                    total_commands = max(1, len(cmds))
+                    if rc == 0 and not cancel.is_set():
+                        for index, (cmd, cwd, env) in enumerate(cmds):
+                            if cancel.is_set():
+                                # 两条命令之间的间隙也能取消：绝不启动下一条。
+                                break
+                            if step != "train":
+                                # 前置步骤没有逐批进度源，用"已完成几条命令"做台阶。
+                                _raise_progress_floor(step, 100.0 * index / total_commands)
                             stage = _stage_for_command(cmd)
                             if stage:
                                 epochs = _stage_epochs(stage, progress_meta)
@@ -457,19 +648,35 @@ def start_job(step, title, cmds, pre=None, progress_meta=None):
                             except Exception:
                                 pass
                             rc = proc.wait()
+                            if cancel.is_set():
+                                break
                             if rc != 0:
                                 f.write(f"\n[退出码 {rc}]\n".encode("utf-8", "replace"))
                                 break
+                            if step != "train":
+                                _raise_progress_floor(step, 100.0 * (index + 1) / total_commands)
+            status = ST_CANCELLED if cancel.is_set() else (ST_DONE if rc == 0 else ST_FAIL)
         finally:
             with _JOBS_LOCK:
                 if _JOBS.get(job_id):
                     _JOBS[job_id]["proc"] = None
-            fields = {"status": ST_DONE if rc == 0 else ST_FAIL, "rc": rc, "ended": _now()}
-            if rc == 0 and step == "train":
+            # 收尾时再判一次取消：等租约/命令间隙/异常退出都可能让用户在此之前
+            # 点了停止，那种情况不是"训练失败"。
+            final_status = ST_CANCELLED if cancel.is_set() else status
+            fields = {"status": final_status, "rc": rc, "ended": _now()}
+            if final_status == ST_CANCELLED:
+                # 用户主动停止：不是故障，别让训练页显示"训练失败"。
+                fields["note"] = "用户已取消。"
+            elif rc == 0 and step == "train":
                 progress = load_state()["steps"].get(step, {}).get("progress") or default_progress()
                 progress.update(overall_percent=100.0, global_percent=100.0, stage_percent=100.0)
                 fields["progress"] = progress
             _update_step(step, **fields)
+            # 内存治理②：训练会话结束（done/failed/cancelled 均走此路径）→ 重新预热引擎。
+            try:
+                memory_governor.restore_after_training()
+            except Exception as gov_exc:
+                logging.getLogger(__name__).warning("训练后内存恢复失败：%s", gov_exc)
 
     t = threading.Thread(target=_run, daemon=True, name=f"train-{job_id}")
     with _JOBS_LOCK:
@@ -479,17 +686,37 @@ def start_job(step, title, cmds, pre=None, progress_meta=None):
 
 
 def stop_job(job_id):
-    """请求终止一个正在运行的任务；进程被终止后状态会置 fail（rc != 0）。"""
+    """请求终止一个正在运行的任务。
+
+    取消语义覆盖整个生命周期：已经起子进程就 ``terminate()``；还在等 GPU 租约、
+    或者正处在两条命令之间时没有活进程，此时**置位取消事件并把状态立刻记为
+    cancelled**——线程在拿到卡 / 下一轮循环看到事件后不会再启动任何命令。
+    旧实现只看子进程，这几种情况下返回 False，界面提示"没有可停止的任务"，而训练
+    在显卡空出来后照样开始。返回 True 表示"已受理取消"。
+    """
     with _JOBS_LOCK:
         job = _JOBS.get(job_id)
-        proc = job["proc"] if job else None
+        if job is None:
+            return False
+        thread = job.get("thread")
+        proc = job.get("proc")
+        cancel = job.get("cancel")
+        step = job.get("step")
+        if thread is not None and not thread.is_alive():
+            # 线程已结束（任务跑完了）：不是可取消对象。
+            return False
+    if cancel is not None:
+        cancel.set()
     if proc is not None and proc.poll() is None:
         try:
             proc.terminate()
-            return True
         except OSError:
-            return False
-    return False
+            pass
+        return True
+    # 没有活子进程：等租约/命令间隙。立刻体现在状态上，界面不再"进行中"。
+    if isinstance(step, str) and step in STEPS:
+        _update_step(step, status=ST_CANCELLED, note="用户已取消。", ended=_now())
+    return True
 
 
 def running_jobs():
@@ -988,3 +1215,5 @@ def train_env_html(cfg):
     else:
         fix_html = '<div class="gp-train-env-fix" style="color:var(--gp-ok);margin-top:14px;font-size:13px;">✓ 环境就绪，可以开始训练。</div>'
     return '<div class="gp-train-env-check">' + dots + fix_html + '</div>'
+
+

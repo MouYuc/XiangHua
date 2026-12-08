@@ -17,6 +17,7 @@ from typing import Any
 
 import soundfile as sf
 
+from backend.infra.proc import subprocess_flags
 from tools.rules import safe_name
 
 
@@ -103,6 +104,7 @@ def concat_audio(files: list[Path], destination: Path) -> Path:
             ],
             capture_output=True,
             text=True,
+            **subprocess_flags(),
         )
         if completed.returncode != 0:
             destination.unlink(missing_ok=True)

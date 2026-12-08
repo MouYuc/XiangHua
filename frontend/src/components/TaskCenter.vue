@@ -46,10 +46,22 @@ const finishedPool = computed(() =>
 
 const visibleRunning = computed(() => list.value.filter((job) => jobCategory(job) === catFilter.value))
 const visibleFinished = computed(() => finishedPool.value.filter((job) => jobCategory(job) === catFilter.value).slice(0, 8))
+
+/**
+ * 面板标题：把「真正在跑」和「排队等 GPU」分开报。
+ * ``activeJobs`` 是 running + queued 的合集，直接标成「正在运行 · N」会
+ * 多报——用户看到 3 个"运行中"却只有 1 个在动，会怀疑界面卡了。
+ */
+const runningCount = computed(() => visibleRunning.value.filter((job) => job.status === 'running').length)
+const queuedCount = computed(() => visibleRunning.value.filter((job) => job.status === 'queued').length)
+const runningHeading = computed(() => (
+  queuedCount.value ? `运行中 ${runningCount.value} · 排队 ${queuedCount.value}` : `运行中 ${runningCount.value}`
+))
 const rootEl = ref<HTMLElement | null>(null)
 
 // GPU 队列状态：任务中心不只显示"谁在跑"，也显示"谁在排队等 GPU"。
-type GpuState = { busy: boolean; holder: string; queue_length: number }
+type GpuHolder = { label?: string; kind?: string; job_id?: string } | string | null
+type GpuState = { busy: boolean; holder: GpuHolder; queue_length: number }
 const gpu = ref<GpuState | null>(null)
 const gpuTimer = ref<number | undefined>(undefined)
 
@@ -77,11 +89,22 @@ function isWaitingForGpu(job: JobRecord): boolean {
   return typeof job.progress === 'number' && job.progress <= 0
 }
 
+/** GPU 持有者的可读名：后端给的是 {label, kind, job_id} 对象，别直接插值
+ *  （曾把对象渲染成「GPU 占用中：[object Object]」，2026-12-01 用户截图）。 */
+function holderLabel(holder: GpuHolder): string {
+  if (typeof holder === 'string') return holder || '其他任务'
+  if (holder && typeof holder === 'object') {
+    const label = holder.label || holder.kind || holder.job_id
+    if (label) return String(label)
+  }
+  return '其他任务'
+}
+
 function gpuLine(): string {
   if (!gpu.value) return ''
   if (!gpu.value.busy) return 'GPU 空闲'
   const queue = gpu.value.queue_length ? ` · 排队 ${gpu.value.queue_length}` : ''
-  return `GPU 占用中：${gpu.value.holder || '其他任务'}${queue}`
+  return `GPU 占用中：${holderLabel(gpu.value.holder)}${queue}`
 }
 
 async function pollGpu() {
@@ -180,7 +203,7 @@ onUnmounted(() => {
       <span class="t">任务</span><span v-if="badge" class="b">{{ badge }}</span>
     </button>
     <div v-if="open" ref="popEl" class="task-pop" role="dialog" aria-label="任务中心" :style="popStyle">
-      <div class="h">正在运行 · {{ visibleRunning.length }}</div>
+      <div class="h">{{ runningHeading }}</div>
       <div class="gpu-line mono">{{ gpuLine() }}</div>
       <div class="cat-row" role="tablist" aria-label="任务分类">
         <button

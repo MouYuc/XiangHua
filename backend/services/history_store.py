@@ -54,6 +54,18 @@ def load_history() -> list[dict[str, Any]]:
     return data if isinstance(data, list) else []
 
 
+def load_history_strict() -> list[dict[str, Any]]:
+    """History rows, **raising** when the file cannot be read.
+
+    Destructive callers must use this instead of :func:`load_history`: a
+    best-effort read turns "no output directory is referenced" and "I could not
+    check what is referenced" into the same empty list, and the next step is
+    ``rmtree``.
+    """
+    data = _history_store().read()
+    return data if isinstance(data, list) else []
+
+
 def _write_history(history: list[dict[str, Any]]) -> None:
     _history_store().write(list(history)[:HISTORY_LIMIT])
 
@@ -99,6 +111,16 @@ def _load_downloads() -> dict[str, dict[str, str]]:
 
 def _save_downloads(downloads: dict[str, dict[str, str]]) -> None:
     _downloads_store().write(downloads)
+
+
+def load_downloads_strict() -> dict[str, dict[str, str]]:
+    """Download credentials, **raising** when the file cannot be read.
+
+    Same contract as :func:`load_history_strict`, for the same reason: retention
+    deletes output directories that no credential points at.
+    """
+    data = _downloads_store().read()
+    return data if isinstance(data, dict) else {}
 
 
 def _prune_downloads(downloads: dict[str, dict[str, str]]) -> dict[str, dict[str, str]]:

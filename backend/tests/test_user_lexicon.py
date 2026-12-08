@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -55,6 +56,38 @@ class LexiconServiceTests(unittest.TestCase):
         self.assertEqual(user_lexicon.active_overrides(self.path), {})
         user_lexicon.upsert_entry("甲", "A", path=self.path)
         self.assertEqual(user_lexicon.active_overrides(self.path), {"甲": "A"})
+
+    def test_corrupt_file_is_quarantined_before_the_first_rewrite(self) -> None:
+        """损坏文件必须先备份再重建，否则用户其余词条无从恢复。
+
+        旧实现直接按「空词典」读、再整文件覆盖：原文件的字节永久消失。
+        """
+        self.path.write_text("{not json", encoding="utf-8")
+        user_lexicon.upsert_entry("甲", "A", path=self.path)
+        backups = list(self.path.parent.glob("lexicon.json.corrupt-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text(encoding="utf-8"), "{not json")
+        self.assertEqual(user_lexicon.active_overrides(self.path), {"甲": "A"})
+
+    def test_locked_file_is_not_overwritten(self) -> None:
+        """被占用（WinError 32/5）时保存要报错，绝不能拿空词典覆盖文件。"""
+        user_lexicon.upsert_entry("重创", "虫创", path=self.path)
+        user_lexicon.upsert_entry("圣辉之剑", "剩辉之见", path=self.path)
+        before = self.path.read_bytes()
+        reader = Path.read_text
+        target_name = self.path.name
+
+        def failing(self, *args, **kwargs):
+            if self.name == target_name:
+                raise PermissionError(13, "另一个程序正在使用此文件，进程无法访问。")
+            return reader(self, *args, **kwargs)
+
+        with patch.object(Path, "read_text", failing):
+            with self.assertRaises(user_lexicon.LexiconError):
+                user_lexicon.upsert_entry("新词", "X", path=self.path)
+            # 读路径仍然优雅降级（合成不能因为词典被占用就失败）
+            self.assertEqual(user_lexicon.active_overrides(self.path), {})
+        self.assertEqual(self.path.read_bytes(), before)
 
 
 class UserOverridesInPlanTests(unittest.TestCase):

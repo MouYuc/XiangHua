@@ -14,10 +14,12 @@ dependency arrow pointing one way *and* keeps every existing
 
 from __future__ import annotations
 
+import contextvars
 import re
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -59,6 +61,28 @@ class SynthesisHooks:
 
 
 SHORT_OUTPUT_RATIO = 0.25
+
+
+#: Which job owns the synthesis running on this thread. The GPU lease is taken
+#: inside the pipeline (the worker thread), so the job id has to travel with the
+#: call — otherwise ``/api/overview.gpu.holder.job_id`` is always empty and the
+#: task centre cannot name the run holding the card.
+_CURRENT_JOB_ID: contextvars.ContextVar[str] = contextvars.ContextVar("xianghua_synthesis_job_id", default="")
+
+
+@contextmanager
+def job_scope(job_id: str) -> Iterator[None]:
+    """Attribute the synthesis done inside this block to ``job_id``."""
+    token = _CURRENT_JOB_ID.set(str(job_id or ""))
+    try:
+        yield
+    finally:
+        _CURRENT_JOB_ID.reset(token)
+
+
+def current_job_id() -> str:
+    """The job id of the synthesis running on this thread (may be empty)."""
+    return _CURRENT_JOB_ID.get()
 
 
 PRONUNCIATION_MANIFEST_SCHEMA_VERSION = 1
@@ -128,6 +152,29 @@ class _ReadbackJudge:
         self._attempted = False
         self.reason = ""
 
+    def unload(self) -> bool:
+        """释放 SenseVoice 读回常驻（内存治理）；返回卸载前是否有驻留。
+
+        下次合成需要读回时 ``_ensure`` 会按原机制懒加载（attempted 重置，
+        重试窗口照旧）。约省 1GB RAM 与对应 VRAM。
+        """
+        resident = self._model is not None or self._cer is not None
+        self._model = None
+        self._cer = None
+        self._attempted = False
+        if resident:
+            import gc
+
+            gc.collect()
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+        return resident
+
     def _ensure(self) -> None:
         if self._model is not None and self._cer is not None:
             return
@@ -149,6 +196,15 @@ class _ReadbackJudge:
         except Exception as exc:  # a missing judge must never break synthesis
             self.reason = f"{type(exc).__name__}: {exc}"
             logger.warning("读回判定模型不可用，选 take 暂时停用：%s", self.reason)
+
+    def prewarm(self) -> dict[str, Any]:
+        """启动/训练结束时的附加预热：把 SenseVoice 提前加载好。
+
+        失败只记 reason（与懒加载同一机制），绝不抛出——预热不能因此报 failed。
+        """
+        if self._model is None or self._cer is None:
+            self._ensure()
+        return self.status()
 
     def cer(self, audio_path: Path, reference_text: str) -> float | None:
         """Readback CER against the rendered text; None means "no opinion"."""
@@ -265,7 +321,11 @@ def synthesize_lines(
     # take in progress. The validation above stays outside the lease so a bad
     # request fails immediately instead of queueing behind a long job. A busy
     # card raises GpuBusyTimeout, which callers surface as a user-facing error.
-    with GPU_ARBITER.lease("synthesis", job_id="", label=f"合成 {len(lines)} 句"):
+    with GPU_ARBITER.lease(
+        "synthesis",
+        job_id=current_job_id(),
+        label=f"合成 {len(lines)} 句",
+    ):
         return run_locked(
             cfg, lines, output_dir, progress_cb, event_cb, should_stop=should_stop, hooks=hooks
         )
@@ -536,7 +596,17 @@ def run_locked(
     except Exception as exc:  # a manifest failure must not discard finished audio
         pronunciation_manifest_error = f"{type(exc).__name__}: {exc}"
     hooks.append_history([
-        {"time": datetime.now().strftime("%m-%d %H:%M"), "text": item["text"], "params": f"t{cfg['temperature']}/s{cfg['sample_steps']}/text={cfg.get('text_lang', 'zh')}/prompt={cfg.get('prompt_lang', 'zh')}", "name": Path(item["file"]).name, "file": item["file"], "download_id": item["download_id"]}
+        {
+            "time": datetime.now().strftime("%m-%d %H:%M"),
+            "text": item["text"],
+            "params": f"t{cfg['temperature']}/s{cfg['sample_steps']}/text={cfg.get('text_lang', 'zh')}/prompt={cfg.get('prompt_lang', 'zh')}",
+            "name": Path(item["file"]).name,
+            "file": item["file"],
+            "download_id": item["download_id"],
+            # 记录页「时长」列：产物秒数在合成时已经算出，顺手落盘。
+            # 旧条目没有该字段 → 前端显示「—」，不为了补列去 ffprobe 整份历史。
+            "duration": round(float(item.get("duration") or 0.0), 3) or None,
+        }
         for item in completed
     ])
     result = {

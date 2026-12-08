@@ -164,6 +164,23 @@ class DialogueJobManager:
                     )
                 completed = len([item for item in records if item["file"]])
                 broken = len(records) - completed
+                if records and completed == 0:
+                    # 每一句都失败 ≠ 这个任务成功。旧实现无论成败都写 done，
+                    # 任务中心显示"完成"而导出按钮又报"没有可导出的台词"。
+                    self.update(
+                        job_id,
+                        {
+                            "status": "failed",
+                            "current": len(parsed),
+                            "total": len(parsed),
+                            "completed": 0,
+                            "outputs": [dict(item) for item in records],
+                            "error": f"全部 {len(records)} 句台词合成失败，请检查角色声线与逐句错误。",
+                            "message": f"对话合成失败：0/{len(records)} 句。",
+                            "ended_at": _now(),
+                        },
+                    )
+                    return
                 message = f"对话合成完成 {completed}/{len(records)}。"
                 if broken:
                     message = f"对话合成完成 {completed}/{len(records)}，其中 {broken} 句失败。"

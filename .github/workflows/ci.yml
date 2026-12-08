@@ -74,6 +74,42 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
+      - name: Bootstrap entry isolation guard
+        # 方案 §3 S5：主应用代码禁止引 bootstrap/（独立 Vite 入口必须保持隔离，
+        # 否则首启引导页的体积与生命周期会串进主 chunk）。
+        # fail-closed（2026-11-30 审计）：此前 grep 失败被 `|| true` 吞成空串，
+        # working-directory/src 不存在时会静默通过；匹配面也只看字面 "src/bootstrap"。
+        run: |
+          set -eu
+          if [ ! -d src ]; then
+            echo "::error::src 目录不存在——检查 working-directory 是否仍为 frontend"
+            exit 1
+          fi
+          hits=$(grep -rnE "(from|import)[[:space:]]*\(?[[:space:]]*['\"][^'\"]*bootstrap/|@/bootstrap|src/bootstrap|url\(['\"]?[^)]*bootstrap/" src \
+                   --include="*.ts" --include="*.vue" --include="*.css" | grep -v "^src/bootstrap/" || true)
+          if [ -n "$hits" ]; then
+            echo "::error::主应用代码引用了 bootstrap/（隔离被破坏）"
+            echo "$hits"
+            exit 1
+          fi
+          if grep -qi "bootstrap" index.html; then
+            echo "::error::主入口 index.html 不得引用 bootstrap"
+            exit 1
+          fi
       - run: npm test
       # `build` runs vue-tsc --noEmit first, so this also enforces type-checking.
       - run: npm run build
+
+  desktop-shell:
+    name: Desktop shell tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+      - run: pip install -r requirements-ci.txt
+      # 瘦壳与 bootstrap 后端的纯 HTTP/逻辑测试（testpaths 不含此目录，故单独跑）；
+      # 不装 torch 也能过：deps 探测在测试里被 stub，真实探测由本机全环境覆盖。
+      - run: python -m pytest desktop/shell/tests -q

@@ -9,19 +9,21 @@
  * 防抖自动保存。移动端（≤900px）整体收进浮层，close 事件由主视图接。
  */
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { ACCENT_OPTIONS, LANGUAGE_OPTIONS, useConfig } from '@/composables/useConfig'
+import { ACCENT_OPTIONS, LANGUAGE_OPTIONS, promptLangKey, useConfig } from '@/composables/useConfig'
 import { usePage } from '@/composables/usePage'
 import { useReferenceAudio } from '@/composables/useReferenceAudio'
+import { useSynthesis } from '@/composables/useSynthesis'
 import { useVoices } from '@/composables/useVoices'
 
 defineOptions({ name: 'InspectorPanel' })
 
 const emit = defineEmits<{ close: [] }>()
 
-const { config, saving, savedAt } = useConfig()
+const { config, saving, savedAt, saveFailed, saveRetrying } = useConfig()
 const { setPage } = usePage()
 const voices = useVoices()
 const reference = useReferenceAudio()
+const synthesis = useSynthesis()
 
 const currentProfile = computed(() => voices.profileById(config.voice_profile_id || 'current'))
 const currentCard = computed(
@@ -35,15 +37,34 @@ const refBasename = computed(() => (config.ref_audio || '').split(/[\\/]/).pop()
 const pairMismatch = computed(() => reference.pair.value?.status === 'mismatched')
 
 const saveHint = computed(() => {
+  // 保存失败时不能再显示「已自动保存」：失败后有一次 2s 自动重试，
+  // 重试也失败就要求人处理，这段时间 savedAt 一直是旧值。
+  // 文案与顶栏保持一致（同一种失败状态不该有两种写法）。
+  if (saveRetrying.value) return '保存失败 · 重试中…'
+  if (saveFailed.value) return '保存失败 · 改动未保存'
   if (saving.value) return '保存中…'
   if (savedAt.value) return '已自动保存'
   return ''
 })
 
-// —— 语言：「自动」只是显示态（后端 prompt_lang 恒为具体语种，自动即默认 zh），
-// 行内 <zh>/<en>/<yue>/<ja>/<ko> 标记始终优先。 ——
+// —— 读回判定（SenseVoice）可用性：不可用时选 take 已静默降级，
+// 原因来自每个合成快照的 `readback.status()`，必须能看见。 ——
+const readbackInfo = computed(() => {
+  const info = synthesis.readback.value
+  if (!info) return { text: '—', hint: '生成一次后显示读回判定是否可用', bad: false }
+  if (info.available) return { text: '可用 · 引擎自动', hint: '', bad: false }
+  if (!info.attempted) return { text: '待首次生成时检测', hint: '', bad: false }
+  return {
+    text: '不可用 · 只保留第一个 take',
+    hint: info.reason || '读回模型不可用，质量兜底已停用（不影响出音频）。',
+    bad: true,
+  }
+})
+
+// —— 参考音语种：写的是配置里的 prompt_lang（参考音的转写语种），
+// 不是台词语种——台词语种由行内 <zh>/<en>/… 标签决定。配置里没有「自动」这个
+// 值：自动就是默认的 zh，所以选「自动」必须写回 zh，而不是只改高亮。 ——
 const LANG_SEG = [{ key: 'auto', label: '自动' }, ...LANGUAGE_OPTIONS.map((item) => ({ key: item.value, label: item.label }))]
-const autoLang = ref(true)
 // 分区说明折叠：标题右侧 ⓘ，点开才显示小字说明（语言 / 广普程度）。
 const infoOpen = ref<{ lang: boolean; accent: boolean }>({ lang: false, accent: false })
 
@@ -55,14 +76,9 @@ function onDocumentClick(event: MouseEvent) {
 }
 onMounted(() => document.addEventListener('click', onDocumentClick))
 onUnmounted(() => document.removeEventListener('click', onDocumentClick))
-const activeLangKey = computed(() => (autoLang.value ? 'auto' : config.prompt_lang))
+const activeLangKey = computed(() => promptLangKey(config.prompt_lang))
 function setLang(key: string) {
-  if (key === 'auto') {
-    autoLang.value = true
-    return
-  }
-  autoLang.value = false
-  config.prompt_lang = key as typeof config.prompt_lang
+  config.prompt_lang = (key === 'auto' ? 'zh' : key) as typeof config.prompt_lang
 }
 
 const ACCENT_SEG = ACCENT_OPTIONS.map((item) => ({ key: item.value, label: item.value === 'off' ? '关' : item.label }))
@@ -130,22 +146,22 @@ function resetParams() {
       <span class="lbl">声音卡</span>
       <div class="kv-row">
         <b class="ins-name">{{ voiceName }}</b>
-        <span class="tag" :class="refOk ? 'tag-ink' : 'warn'">{{ refOk ? '可用' : '未配参考音' }}</span>
+        <span class="tag" :class="refOk ? 'tag-ink' : 'warn'">{{ refOk ? '可用' : '参考音缺失' }}</span>
         <span v-if="currentCard" class="v">{{ currentCard.active_version }} · {{ currentCard.version_count }} 版</span>
       </div>
-      <div class="kv-row"><span class="k">参考音</span><span class="v" :title="config.ref_audio">{{ refOk ? refBasename : '未配置 · 去声音库建档' }}</span></div>
+      <div class="kv-row"><span class="k">参考音</span><span class="v" :title="config.ref_audio">{{ refOk ? refBasename : '去声音库建档' }}</span></div>
       <div v-if="pairMismatch" class="pair-note">参考音与参考文本不匹配：{{ reference.pair.value?.message }}</div>
       <button class="alink" type="button" @click="setPage('voices')">在声音库中查看 →</button>
     </div>
 
-    <!-- 语言 -->
+    <!-- 参考音语种 -->
     <div class="ins-sec">
       <div class="sec-head">
-        <span class="lbl">语言</span>
-        <button class="info-btn" :class="{ on: infoOpen.lang }" type="button" title="说明" aria-label="语言说明" @click="infoOpen.lang = !infoOpen.lang">
+        <span class="lbl">参考音语种</span>
+        <button class="info-btn" :class="{ on: infoOpen.lang }" type="button" title="说明" aria-label="参考音语种说明" @click="infoOpen.lang = !infoOpen.lang">
           <svg class="ic sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><path d="M12 10.6v5.6" /><path d="M12 7.6h.01" /></svg>
         </button>
-        <div v-if="infoOpen.lang" class="info-pop">行内 &lt;zh&gt; / &lt;en&gt; / &lt;yue&gt; / &lt;ja&gt; / &lt;ko&gt; 标记优先；台词区输入 &lt; 会自动弹出语种标签菜单。</div>
+        <div v-if="infoOpen.lang" class="info-pop">这里选的是「参考音那段话」的语种（prompt_lang），决定参考音怎么被引擎读；它不改变台词语种。台词语种请用行内标签：&lt;zh&gt; / &lt;yue&gt; / &lt;en&gt; / &lt;ja&gt; / &lt;ko&gt;（台词区输入 &lt; 会自动弹出菜单）。「自动」即中文。</div>
       </div>
       <div class="seg">
         <button v-for="item in LANG_SEG" :key="item.key" type="button" :class="{ on: activeLangKey === item.key }" @click="setLang(item.key)">{{ item.label }}</button>
@@ -207,7 +223,10 @@ function resetParams() {
           <span class="bound">{{ row.max }}</span>
         </div>
       </div>
-      <div class="kv-row"><span class="k">读回选句</span><span class="v">引擎自动</span></div>
+      <div class="kv-row">
+        <span class="k">读回选句</span>
+        <span class="v" :class="{ 'rb-bad': readbackInfo.bad }" :title="readbackInfo.hint">{{ readbackInfo.text }}</span>
+      </div>
       <div class="adv-foot">
         <button class="alink" type="button" @click="resetParams">恢复默认（清晰优先）</button>
       </div>
@@ -247,6 +266,7 @@ function resetParams() {
 .kv-row{display:flex;align-items:center;gap:10px;padding:3px 0;font-size:12.5px;color:var(--text2)}
 .kv-row .k{font-family:var(--mono);font-size:11px;color:var(--text3);flex:none}
 .kv-row .v{margin-left:auto;font-family:var(--mono);font-size:11.5px;color:var(--text);text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:168px}
+.kv-row .v.rb-bad{color:var(--err)}
 .tag-ink{border-color:var(--text2);color:var(--text);background:transparent}
 .pair-note{font-size:11.5px;color:var(--warn);background:var(--warn-bg);border:1px solid var(--warn-bd);border-radius:var(--r);padding:6px 8px;margin:6px 0;line-height:1.6}
 .ins-note{font-family:var(--mono);font-size:10.5px;color:var(--text3);padding-top:8px;line-height:1.6}

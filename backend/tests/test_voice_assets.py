@@ -5,12 +5,16 @@ from __future__ import annotations
 import copy
 import json
 import sys
+import tempfile
+import threading
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
+import soundfile as sf
 from fastapi.testclient import TestClient
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -20,6 +24,19 @@ if str(REPO_ROOT) not in sys.path:
 import backend.app as app_module
 from backend.api import deps
 from backend.services import voice_assets
+
+#: POST /synthesis validates that ref_audio exists on disk, so the shared fixture
+#: must point at a real (tiny) wav instead of a fake relative path.
+_REF_WAV_CACHE: list[str] = []
+
+
+def _ref_wav() -> str:
+    if not _REF_WAV_CACHE:
+        directory = tempfile.mkdtemp(prefix="xh_ref_")
+        path = Path(directory) / "ref.wav"
+        sf.write(str(path), 0.1 * np.sin(np.linspace(0, 1000, 8000)), 16000)
+        _REF_WAV_CACHE.append(str(path))
+    return _REF_WAV_CACHE[0]
 
 
 def _config(**overrides):
@@ -123,6 +140,56 @@ class VoiceCardStoreTests(unittest.TestCase):
         self.assertIn("vc_broken", ids)
         broken = next(card for card in cards if card["voice_id"] == "vc_broken")
         self.assertTrue(broken.get("corrupt"))
+
+
+class VoiceCardConcurrencyTests(unittest.TestCase):
+    """并发保存版本不得丢条目；版本号也不再按 len(versions)+1 计算。"""
+
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.store = voice_assets.VoiceCardStore(self.root)
+
+    def test_concurrent_add_version_keeps_every_version(self) -> None:
+        card = self.store.create(_config(), "并发声线")
+        workers = 6
+        barrier = threading.Barrier(workers)
+        errors: list[BaseException] = []
+
+        def worker(index: int) -> None:
+            try:
+                barrier.wait(timeout=5)
+                self.store.add_version(
+                    card["voice_id"], _config(ref_audio=f"ref{index}.wav"), notes=f"第 {index} 次"
+                )
+            except BaseException as exc:  # pragma: no cover - surfaced by the assert below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(index,)) for index in range(workers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=15)
+
+        self.assertEqual(errors, [])
+        reloaded = self.store.get(card["voice_id"])
+        self.assertEqual(len(reloaded["versions"]), workers + 1)
+        versions = [entry["version"] for entry in reloaded["versions"]]
+        self.assertEqual(len(set(versions)), workers + 1, versions)
+
+    def test_next_version_uses_highest_minor_not_version_count(self) -> None:
+        card = self.store.create(_config(), "编号")
+        path = self.root / card["voice_id"] / "card.json"
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        first = payload["versions"][0]["version"]
+        gathered = first.replace(".1", ".3")  # 模拟历史里出现过缺口/曾经删过版本
+        payload["versions"].append({**copy.deepcopy(payload["versions"][0]), "version": gathered})
+        payload["active_version"] = gathered
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+        updated = self.store.add_version(card["voice_id"], _config(ref_audio="new.wav"))
+        self.assertEqual(updated["versions"][-1]["version"], first.replace(".1", ".4"))
 
 
 class ApplyVoiceCardTests(unittest.TestCase):
@@ -230,7 +297,7 @@ class VoiceCardRouteTests(unittest.TestCase):
         saved: dict = {}
         # The saved config drifts after the card exists; activating must restore
         # the card's frozen version, not the current values.
-        drifted = _config(ref_audio="drifted.wav", ref_text="漂移了。")
+        drifted = _config(ref_audio=_ref_wav(), ref_text="漂移了。")
         with patch.object(app_module.core, "load_config", lambda: drifted), patch.object(
             app_module.core, "save_config", lambda cfg: saved.update(cfg) or cfg
         ):
@@ -246,7 +313,11 @@ class VoiceCardRouteTests(unittest.TestCase):
         self.assertTrue(any(style["style_id"] == "natural" for style in styles))
 
     def test_synthesis_applies_card_before_starting_the_job(self) -> None:
-        card = self.client.post("/api/voice-cards", json={"display_name": "我的声线"}).json()["card"]
+        real_ref = _config(ref_audio=_ref_wav(), ref_text="参考。")
+        with patch.object(app_module.core, "load_config", lambda: real_ref):
+            card = self.client.post(
+                "/api/voice-cards", json={"display_name": "我的声线"}
+            ).json()["card"]
         captured: dict = {}
 
         def fake_start(config, text):
@@ -265,15 +336,17 @@ class VoiceCardRouteTests(unittest.TestCase):
             }
 
         backend = SimpleNamespace(warmup_status=lambda: {"status": "ready", "message": ""})
-        with patch.object(app_module.core, "SYNTHESIS_BACKEND", backend), patch.object(
-            app_module.SYNTHESIS_JOBS, "start", fake_start
+        with (
+            patch.object(app_module.core, "SYNTHESIS_BACKEND", backend),
+            patch.object(app_module.SYNTHESIS_JOBS, "start", fake_start),
+            patch.object(app_module.core, "load_config", lambda: real_ref),
         ):
             response = self.client.post(
                 "/api/synthesis",
                 json={"text": "测试。", "voice_card_id": card["voice_id"]},
             )
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(captured["config"]["ref_audio"], "prepared/ref.wav")
+        self.assertEqual(captured["config"]["ref_audio"], _ref_wav())
         self.assertEqual(captured["config"]["voice_card_id"], card["voice_id"])
 
     def test_synthesis_with_unknown_card_is_404(self) -> None:

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { usePage } from '@/composables/usePage'
 import { useConfig } from '@/composables/useConfig'
 import { useSynthesis } from '@/composables/useSynthesis'
@@ -9,6 +9,7 @@ import TaskCenter from '@/components/TaskCenter.vue'
 import CommandPalette from '@/components/CommandPalette.vue'
 import SettingsModal from '@/components/SettingsModal.vue'
 import ToastStack from '@/components/ToastStack.vue'
+import DesktopTitlebar from '@/components/DesktopTitlebar.vue'
 import WorkbenchView from '@/views/WorkbenchView.vue'
 import VoicesView from '@/views/VoicesView.vue'
 import VoiceWizardView from '@/views/VoiceWizardView.vue'
@@ -28,6 +29,9 @@ const cmdkOpen = ref(false)
 const NAV_LABELS: Record<string, string> = { workbench: '工作台', voices: '声音库', history: '记录' }
 
 const savedAtText = computed(() => {
+  // 保存失败时不能再显示旧时间戳冒充「已自动保存」。
+  if (configStore.saveRetrying.value) return '保存失败 · 重试中…'
+  if (configStore.saveFailed.value) return '保存失败 · 改动未保存'
   if (!savedAt.value) return ''
   const at = new Date(savedAt.value)
   return `已自动保存 · ${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`
@@ -35,6 +39,8 @@ const savedAtText = computed(() => {
 
 const engineState = computed(() => {
   if (synthesis.busy.value) return { tone: 'busy', label: '引擎合成中' }
+  // 引擎根目录换过但进程仍跑旧环境：显示「就绪」只会引导用户去撞一次必败的合成。
+  if (synthesis.restartRequired.value) return { tone: 'bad', label: '引擎已切换 · 需重启' }
   if (synthesis.readiness.value.status === 'ready') return { tone: '', label: '引擎就绪' }
   if (synthesis.readiness.value.status === 'warming') return { tone: 'busy', label: '引擎预热中' }
   if (synthesis.readiness.value.status === 'failed') return { tone: 'bad', label: '引擎未就绪' }
@@ -44,6 +50,20 @@ const engineState = computed(() => {
 watch(cmdkOpen, (open) => {
   if (open) void voices.loadVoiceOptions()
 })
+
+/**
+ * 全局 ⌘K / Ctrl+K：顶栏按钮的键帽与 title 一直承诺这个快捷键，但此前只有
+ * CommandPalette 内部的「关闭」监听（面板没开时按 K 毫无反应）。这里补上真正的
+ * 唤起；关闭由 CommandPalette 自己处理（它会 preventDefault），所以这里只看
+ * 「还没被处理」的事件，且只负责打开——两个监听器不会互相打架。
+ */
+function onGlobalKey(event: KeyboardEvent) {
+  if (event.defaultPrevented) return
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault()
+    cmdkOpen.value = true
+  }
+}
 
 /**
  * 桌面壳标记（2026-11-30 审计）：只有 pywebview 壳里才隐藏滚动条（纸面观感），
@@ -60,11 +80,18 @@ onMounted(() => {
   void loadConfig()
   synthesis.initSynthesis()
   void voices.loadVoiceOptions()
+  window.addEventListener('keydown', onGlobalKey)
+})
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', onGlobalKey)
 })
 </script>
 
 <template>
   <div class="app-shell" :class="{ 'app-full': page === 'workbench' }">
+    <!-- 壳内运行的桌面标题栏（浏览器直开时不渲染）：拖拽/最小化/关闭经桥走壳 -->
+    <DesktopTitlebar />
     <div class="page">
       <!-- 顶部导航（D 稿） -->
       <nav class="nav">
@@ -88,8 +115,8 @@ onMounted(() => {
         <div class="nav-right">
           <span v-if="savedAtText" class="autosave">{{ savedAtText }}</span>
 
-          <!-- 引擎状态（mono 小字状态点，点击打开设置） -->
-          <button class="eng" type="button" :title="`${engineState.label} · v2Pro · 打开设置`" @click="settingsOpen = true">
+          <!-- 引擎状态（mono 小字状态点，点击打开设置）：不写死版本号，模型信息在设置里 -->
+          <button class="eng" type="button" :title="`${engineState.label} · 打开设置`" @click="settingsOpen = true">
             <span class="st" :class="engineState.tone"></span>{{ engineState.label }}
           </button>
 

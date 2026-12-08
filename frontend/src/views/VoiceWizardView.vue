@@ -41,6 +41,12 @@ function pick() {
   fileInput.value?.click()
 }
 
+/** 第 4 步退回第 3 步：改参考文本、看质检报告、或换一段录音都还能做。 */
+function backToReview() {
+  if (saving.value) return
+  confirmed.value = false
+}
+
 function onFile(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
@@ -157,6 +163,10 @@ async function finish() {
       <div class="input-line" style="margin-top:9px">
         <input v-model="voiceName" placeholder="声音名称">
         <button class="btn-primary" type="button" :disabled="saving" @click="finish">完成建档</button>
+      </div>
+      <div style="display:flex;gap:10px;margin-top:10px;align-items:center">
+        <button class="btn-ghost" type="button" :disabled="saving" @click="backToReview">← 返回质检</button>
+        <span style="font-size:11.5px;color:var(--text3)">要改参考文本或换一段录音，都可以回上一步再改。</span>
       </div>
       <p style="font-size:11px;color:var(--text3);margin-top:8px">
         参考音：{{ config.ref_audio.split(/[\\/]/).pop() }}

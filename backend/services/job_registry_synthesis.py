@@ -105,6 +105,12 @@ def collect_dialogue(registry: Any) -> list[dict[str, Any]]:
         status = normalize_status(snapshot.get("status"), kind=KIND_DIALOGUE)
         total = _as_int(snapshot.get("total"))
         completed = _as_int(snapshot.get("completed"))
+        # Same O1 rule as synthesis: a finished job whose every line failed must not
+        # be rendered as a green success in the task centre. (The manager already
+        # writes ``failed`` for that case; this keeps old snapshots honest too.)
+        all_failed = status == STATUS_DONE and bool(total) and total > 0 and completed == 0
+        if all_failed:
+            status = STATUS_FAILED
         progress = None
         if total and completed is not None and total > 0:
             progress = max(0.0, min(1.0, completed / total))
@@ -118,7 +124,8 @@ def collect_dialogue(registry: Any) -> list[dict[str, Any]]:
                 status=status,
                 progress=progress,
                 stage=_text(snapshot.get("message")),
-                error=_text(snapshot.get("error")),
+                error=_text(snapshot.get("error"))
+                or (f"全部 {total} 句台词合成失败，请检查角色声线与逐句错误。" if all_failed else ""),
                 started_at=_text(snapshot.get("started_at")),
                 updated_at=_text(snapshot.get("updated_at")) or _text(snapshot.get("started_at")),
                 cancelable=status in (STATUS_QUEUED, STATUS_RUNNING),

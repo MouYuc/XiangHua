@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -32,9 +33,13 @@ def export_batch(request: BatchExportRequest) -> dict[str, Any]:
     snapshot = deps.SYNTHESIS_JOBS.snapshot(request.job_id)
     if snapshot is None:
         raise HTTPException(status_code=404, detail="合成任务不存在。")
-    if snapshot.get("status") != "done":
-        raise HTTPException(status_code=409, detail="任务还没完成，暂时不能导出整集。")
     outputs = snapshot.get("outputs") or []
+    status = str(snapshot.get("status") or "")
+    # 仍然禁止导出"还在跑"的任务（产物会被后来的结果改变，且旧测试/契约都要求
+    # running → 409）；但取消/部分失败的任务已经不再变化，其中成功的句子是可以
+    # 交付的——只要求"至少有一句成功"，而不再要求整个任务 done。
+    if status not in {"done", "failed", "cancelled"}:
+        raise HTTPException(status_code=409, detail="任务还没完成，暂时不能导出整集。")
     if not any(item.get("file") for item in outputs):
         raise HTTPException(status_code=400, detail="该任务没有成功输出的台词，无法导出。")
     output_dir = deps.exported_output_dir(snapshot, outputs)
@@ -42,8 +47,12 @@ def export_batch(request: BatchExportRequest) -> dict[str, Any]:
         result = batch_production.export_episode(outputs, output_dir)
     except batch_production.BatchExportError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    prefix = {
+        "cancelled": "任务已取消，",
+        "failed": "任务有失败句，",
+    }.get(status, "")
     return {
-        "message": f"已导出 {result['line_count']} 句（{result['failed']} 句缺失被跳过）。",
+        "message": f"{prefix}已导出 {result['line_count']} 句（{result['failed']} 句缺失被跳过）。",
         **deps._public_export_result(result),
     }
 
@@ -81,6 +90,14 @@ def synthesis(request: SynthesisRequest, http_request: Request) -> dict[str, Any
             request.voice_profile_id,
             request.accent_id,
         )
+        # 参考音是合成的硬前提：没有它，逐句都会在引擎里失败，任务中心最后只剩
+        # 一条"全部台词失败"的红色记录。入队前就拦住，给一条能照做的提示。
+        ref_audio = str(prepared.config.get("ref_audio") or "").strip()
+        if not ref_audio or not Path(ref_audio).expanduser().is_file():
+            raise HTTPException(
+                status_code=400,
+                detail="还没有可用参考音，请先在声音库建档再生成。",
+            )
         pair = reference_prompt.reference_pair_check(
             prepared.config.get("ref_audio"),
             prepared.config.get("ref_text"),

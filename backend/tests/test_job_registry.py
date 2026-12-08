@@ -474,6 +474,41 @@ class JobRegistryTrainingTests(RegistryTestBase):
         self.assertEqual(payload["by_kind"]["training"], 1)
 
 
+    def test_fresh_default_state_invents_no_training_job(self) -> None:
+        """A brand-new install must not show a phantom "排队中" training task.
+
+        ``load_state()`` returns ``default_state()`` (five *pending* steps) when
+        ``train_state.json`` does not exist yet, and ``normalize_status`` maps
+        pending onto ``queued`` — so this used to surface as a running job with
+        no process behind it and the GPU idle.
+        """
+        registry = self.make_registry(training_state=train_backend.default_state())
+        payload = registry.list_jobs()
+
+        self.assertEqual(payload["jobs"], [])
+        self.assertEqual(payload["by_kind"]["training"], 0)
+        self.assertEqual(payload["counts"]["queued"], 0)
+
+    def test_pending_step_is_skipped_but_finished_one_is_listed(self) -> None:
+        state = {
+            "steps": {
+                "feat": {"status": "pending", "title": "特征提取"},
+                "train": {
+                    "status": "done",
+                    "title": "模型训练",
+                    "started": "2026-10-17 18:00:00",
+                    "ended": "2026-10-17 18:30:00",
+                    "progress": {"stage": "s2", "overall_percent": 100.0},
+                },
+            }
+        }
+        registry = self.make_registry(training_state=state)
+        records = registry.list_jobs()["jobs"]
+
+        self.assertEqual([record["job_id"] for record in records], ["trainstate_train"])
+        self.assertEqual(records[0]["status"], "done")
+
+
 class JobRegistryCancelTests(RegistryTestBase):
     TRAINING_STATE = {
         "steps": {
@@ -615,17 +650,34 @@ class JobRegistryNormalizationTests(RegistryTestBase):
                     "error": "音频损坏",
                 },
             },
+            {
+                "session_id": "media_3",
+                "name": "第5集",
+                "created_at": "2026-10-17 19:06:00",
+                "updated_at": "2026-10-17 19:21:00",
+                "job": {
+                    "status": "uploading",
+                    "stage": "转码中",
+                    "progress": 0.1,
+                    "message": "正在读取媒体信息并转码。",
+                    "error": "",
+                },
+            },
         ]
         registry = self.make_registry(media_sessions=sessions)
         records = {job["job_id"]: job for job in registry.list_jobs()["jobs"]}
 
-        self.assertEqual(records["media_1"]["status"], "queued")
-        self.assertEqual(records["media_1"]["title"], "第3集")
-        self.assertEqual(records["media_1"]["kind"], "media_analysis")
-        self.assertEqual(records["media_1"]["stage"], "等待上传")
+        # ``idle`` = "nothing has been asked of this session yet", not a queued job:
+        # listing it as 排队中 used to pin a permanent row that would never start.
+        self.assertNotIn("media_1", records)
         self.assertEqual(records["media_2"]["status"], "failed")
         self.assertEqual(records["media_2"]["error"], "音频损坏")
         self.assertFalse(records["media_2"]["cancelable"])
+        # Transcoding runs on a worker thread; it must be visible as running, not
+        # folded into "unknown" (which the task centre renders nowhere).
+        self.assertEqual(records["media_3"]["status"], "running")
+        self.assertEqual(records["media_3"]["stage"], "转码中")
+        self.assertTrue(records["media_3"]["cancelable"])
 
     def test_media_service_is_cached_per_root(self) -> None:
         calls: list[str] = []

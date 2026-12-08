@@ -17,6 +17,18 @@ export const ACCENT_OPTIONS: { value: AccentLevel; label: string; hint: string }
   { value: 'heavy', label: '浓', hint: '完整广普写法' },
 ]
 
+/**
+ * 「参考音语种」选择器应高亮哪一项。
+ *
+ * 配置里没有「自动」这个值——自动就是默认的 zh。此前检查器用一个恒为 true 的
+ * 本地 ref 表示"自动"，于是选项高亮与真正发给后端的 `prompt_lang` 各说各话：
+ * 点回「自动」不会把 en 改回 zh，重开应用后已存的 en 也显示成「自动」。
+ */
+export function promptLangKey(promptLang: string | null | undefined): string {
+  const lang = String(promptLang || '').trim()
+  return !lang || lang === 'zh' ? 'auto' : lang
+}
+
 const DEFAULT_CONFIG: Config = {
   gpt_sovits_root: '',
   gpt_model: '',
@@ -69,11 +81,20 @@ const loaded = ref(false)
 const saving = ref(false)
 const savedAt = ref<number | null>(null)
 const loadError = ref('')
+/** 最近一次自动保存失败且尚未救回来：界面不能再显示「已自动保存」。 */
+const saveFailed = ref(false)
+/** 失败后正在等那一次自动重试。 */
+const saveRetrying = ref(false)
 const toast = useToast()
 
 let hydrating = true
 let saveTimer: number | null = null
+let retryTimer: number | null = null
+let retryCount = 0
 let persistedSignature = ''
+
+const SAVE_RETRY_DELAY_MS = 2000
+const SAVE_RETRY_LIMIT = 1
 
 const signature = computed(() => AUTOSAVE_KEYS.map((key) => String(config[key] ?? '')).join('\u0001'))
 const voiceConfigured = computed(() => Boolean(config.ref_audio?.trim()))
@@ -94,6 +115,7 @@ async function loadConfig() {
     normalize()
     loaded.value = true
     loadError.value = ''
+    saveFailed.value = false
     persistedSignature = signature.value
   } catch (error) {
     loadError.value = error instanceof Error ? error.message : String(error)
@@ -103,15 +125,45 @@ async function loadConfig() {
   }
 }
 
+function clearRetry() {
+  if (retryTimer !== null) {
+    window.clearTimeout(retryTimer)
+    retryTimer = null
+  }
+  saveRetrying.value = false
+}
+
 async function persistConfig(keepalive = false) {
   if (!loaded.value) return
+  clearRetry()
   saving.value = keepalive ? saving.value : true
   try {
     await api.put<Config>('/api/config', { ...config }, { keepalive, timeoutMs: keepalive ? 5000 : 30000 })
     savedAt.value = Date.now()
     persistedSignature = signature.value
+    saveFailed.value = false
+    retryCount = 0
   } catch (error) {
-    toast.error(`保存配置失败：${error instanceof Error ? error.message : String(error)}`)
+    saveFailed.value = true
+    // 失败后必须自己救一次：650ms 防抖已经过去、saveTimer 也清了，如果用户
+    // 不再编辑，这次改动就永远不会写回（pagehide 的 flush 也要看定时器）。
+    const willRetry = !keepalive && retryCount < SAVE_RETRY_LIMIT
+    if (willRetry) {
+      retryCount += 1
+      saveRetrying.value = true
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null
+        saveRetrying.value = false
+        void persistConfig()
+      }, SAVE_RETRY_DELAY_MS)
+    }
+    const message = error instanceof Error ? error.message : String(error)
+    // 同一轮失败只播报一次；自动重试也失败才升级成"需要人处理"。
+    toast.error(
+      willRetry
+        ? `保存配置失败：${message}（${SAVE_RETRY_DELAY_MS / 1000} 秒后自动重试）`
+        : `保存配置失败：${message}。改动尚未保存，请检查后端后重新编辑。`,
+    )
   } finally {
     saving.value = false
   }
@@ -119,7 +171,13 @@ async function persistConfig(keepalive = false) {
 
 function scheduleSave() {
   if (hydrating || !loaded.value) return
-  if (signature.value === persistedSignature) return
+  if (signature.value === persistedSignature) {
+    // 已与服务器一致（例如用户把刚才的改动撤回去了）：之前的失败提示不再成立。
+    saveFailed.value = false
+    return
+  }
+  clearRetry()
+  retryCount = 0
   if (saveTimer !== null) window.clearTimeout(saveTimer)
   saveTimer = window.setTimeout(() => {
     saveTimer = null
@@ -130,6 +188,7 @@ function scheduleSave() {
 watch(signature, scheduleSave)
 
 function flushSave(options: { keepalive?: boolean } = {}) {
+  clearRetry()
   if (saveTimer !== null) {
     window.clearTimeout(saveTimer)
     saveTimer = null
@@ -151,6 +210,8 @@ export function useConfig() {
     loaded,
     saving,
     savedAt,
+    saveFailed,
+    saveRetrying,
     loadError,
     voiceConfigured,
     loadConfig,

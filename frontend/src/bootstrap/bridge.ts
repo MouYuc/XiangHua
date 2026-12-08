@@ -67,10 +67,24 @@ export function connectBridge(
 /**
  * 桥调用兜底：pywebview 桥的 Promise 在异常时是 reject，直接调用不 catch
  * 就是静默失败——所有桥调用统一走这里，失败把错误交给 onBridgeError 显示。
+ *
+ * 注意 resolve 值：壳的 js_api 方法**失败时也 resolve** `{ok:false, error}`（只有
+ * 真异常才 reject）。只处理 reject 等于把「进入像话/关闭窗口没反应」吞成静默
+ * 死点击——所以这里连 resolve 的 ok===false 一起上报。
  */
 export function runBridgeTask(task: Promise<unknown>, onBridgeError: (message: string) => void): void {
   Promise.resolve(task).then(
-    () => onBridgeError(''),
+    (value: unknown) => {
+      const result = value as { ok?: unknown; error?: unknown } | null | undefined
+      if (result && typeof result === 'object' && result.ok === false) {
+        const detail = typeof result.error === 'string' && result.error !== ''
+          ? result.error
+          : '桌面壳拒绝了该操作'
+        onBridgeError(detail)
+        return
+      }
+      onBridgeError('')
+    },
     (error: unknown) => onBridgeError(error instanceof Error ? error.message : String(error)),
   )
 }

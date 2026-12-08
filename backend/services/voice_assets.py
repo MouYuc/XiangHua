@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -165,6 +166,49 @@ def _now_iso() -> str:
 
 def _new_voice_id() -> str:
     return f"vc_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+
+
+#: One lock per ``card.json`` path: two requests that each read-modify-write the
+#: same card used to interleave (both appended a version, the later write won,
+#: and a version silently disappeared from an append-only asset).
+_CARD_LOCKS: dict[str, threading.RLock] = {}
+_CARD_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_for_card(path: Path) -> threading.RLock:
+    try:
+        key = os.path.normcase(str(path.resolve()))
+    except OSError:  # pragma: no cover - unreachable on a normal filesystem
+        key = os.path.normcase(str(path.absolute()))
+    with _CARD_LOCKS_GUARD:
+        lock = _CARD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _CARD_LOCKS[key] = lock
+        return lock
+
+
+def _next_version(card: dict[str, Any]) -> str:
+    """Next ``<date>.<n>`` where ``n`` is one past the highest existing minor.
+
+    Deliberately not ``len(versions) + 1``: concurrent appends computed the same
+    number, so one "new version" replaced another instead of being distinguishable.
+    """
+    versions = [
+        str(entry.get("version") or "")
+        for entry in card.get("versions") or []
+        if isinstance(entry, dict)
+    ]
+    first = versions[0] if versions else ""
+    date_prefix = first.split(".")[0] if "." in first else (first[:10] or time.strftime("%Y-%m-%d"))
+    highest = 0
+    for value in versions:
+        _, _, minor = value.partition(".")
+        try:
+            highest = max(highest, int(minor))
+        except ValueError:
+            continue
+    return f"{date_prefix}.{highest + 1}"
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -312,21 +356,20 @@ class VoiceCardStore:
     def add_version(
         self, voice_id: str, config: dict[str, Any], notes: str | None = None
     ) -> dict[str, Any]:
-        card = self._load(voice_id)
         if not str(config.get("ref_audio") or "").strip():
             raise VoiceAssetError(
                 "当前配置没有参考音频，请先上传一段自然说话音频再新增版本。"
             )
-        base_date = str(card.get("versions", [{}])[0].get("version") or "")[:10]
-        date_prefix = base_date or time.strftime("%Y-%m-%d")
-        version = f"{date_prefix}.{len(card['versions']) + 1}"
-        entry = self._version_from_config(config, notes, _now_iso())
-        entry["version"] = version
-        card["versions"].append(entry)
-        card["active_version"] = version
-        card["updated_at"] = _now_iso()
-        _atomic_write_json(self._card_path(voice_id), card)
-        return card
+        with _lock_for_card(self._card_path(voice_id)):
+            card = self._load(voice_id)
+            version = _next_version(card)
+            entry = self._version_from_config(config, notes, _now_iso())
+            entry["version"] = version
+            card["versions"].append(entry)
+            card["active_version"] = version
+            card["updated_at"] = _now_iso()
+            _atomic_write_json(self._card_path(voice_id), card)
+            return card
 
     def update(
         self,
@@ -337,30 +380,31 @@ class VoiceCardStore:
         consent_id: str | None = None,
         active_version: str | None = None,
     ) -> dict[str, Any]:
-        card = self._load(voice_id)
-        if display_name is not None:
-            trimmed = str(display_name).strip()
-            if not trimmed:
-                raise VoiceAssetError("display_name 不能为空。")
-            card["display_name"] = trimmed
-        if status is not None:
-            if status not in _STATUS_VALUES:
-                raise VoiceAssetError(f"status 只能是 {'/'.join(sorted(_STATUS_VALUES))}。")
-            card["status"] = status
-        if license_id is not None:
-            card["license_id"] = license_id or None
-        if consent_id is not None:
-            card["consent_id"] = consent_id or None
-        if active_version is not None:
-            known = {version["version"] for version in card["versions"]}
-            if active_version not in known:
-                raise VoiceAssetError(
-                    f"版本不存在：{active_version}（可选：{', '.join(sorted(known))}）"
-                )
-            card["active_version"] = active_version
-        card["updated_at"] = _now_iso()
-        _atomic_write_json(self._card_path(voice_id), card)
-        return card
+        with _lock_for_card(self._card_path(voice_id)):
+            card = self._load(voice_id)
+            if display_name is not None:
+                trimmed = str(display_name).strip()
+                if not trimmed:
+                    raise VoiceAssetError("display_name 不能为空。")
+                card["display_name"] = trimmed
+            if status is not None:
+                if status not in _STATUS_VALUES:
+                    raise VoiceAssetError(f"status 只能是 {'/'.join(sorted(_STATUS_VALUES))}。")
+                card["status"] = status
+            if license_id is not None:
+                card["license_id"] = license_id or None
+            if consent_id is not None:
+                card["consent_id"] = consent_id or None
+            if active_version is not None:
+                known = {version["version"] for version in card["versions"]}
+                if active_version not in known:
+                    raise VoiceAssetError(
+                        f"版本不存在：{active_version}（可选：{', '.join(sorted(known))}）"
+                    )
+                card["active_version"] = active_version
+            card["updated_at"] = _now_iso()
+            _atomic_write_json(self._card_path(voice_id), card)
+            return card
 
     def delete(self, voice_id: str) -> dict[str, Any]:
         """永久删除声线卡（整个卡片目录，含版本历史快照）。

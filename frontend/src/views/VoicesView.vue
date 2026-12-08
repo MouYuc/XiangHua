@@ -1,11 +1,23 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { activateVoiceCard, api, deleteVoiceCard, errorMessage, patchVoiceCard, UPLOAD_TIMEOUT_MS, type VoiceCard } from '@/lib/api'
+import {
+  activateVoiceCard,
+  api,
+  ApiError,
+  deleteVoiceCard,
+  errorMessage,
+  patchVoiceCard,
+  resetCurrentVoiceCard,
+  UPLOAD_TIMEOUT_MS,
+  type VoiceCard,
+} from '@/lib/api'
 import {
   asTimbreConvertResult,
   formatTimbreSeconds,
+  TIMBRE_AUTO_RELEASE_NOTE,
   TIMBRE_TOPK_EXPLANATION,
   TIMBRE_TOPK_OPTIONS,
+  TIMBRE_VRAM_CONFLICT_NOTE,
   timbreErrorMessage,
 } from '@/composables/timbre'
 import type { TimbreJob, TimbreSource } from '@/composables/timbre'
@@ -14,6 +26,7 @@ import { useVoices } from '@/composables/useVoices'
 import { useConfig } from '@/composables/useConfig'
 import { useToast } from '@/composables/useToast'
 import { usePolling } from '@/composables/usePolling'
+import { useDeleteConfirm } from '@/composables/deleteConfirm'
 import AudioPlayer from '@/components/AudioPlayer.vue'
 
 defineOptions({ name: 'VoicesView' })
@@ -92,23 +105,48 @@ const filtered = computed(() => entries.value.filter((entry) => {
 }))
 
 function toggleExpand(voiceId: string) {
+  cancelDelete()
   expanded.value = { ...expanded.value, [voiceId]: expanded.value[voiceId] ? '' : 'detail' }
 }
 
-function useVoice(entry: Entry) {
-  if (entry.kind === 'system') {
-    // 切回内置「当前音色」时清掉卡片引用：否则 voice_card_id 悬空，
-    // 「当前使用」高亮与删除守卫都会引用一张不存在的卡。
-    config.voice_card_id = ''
-    config.voice_profile_id = 'current'
-    toast.success('已切换当前音色，回工作台即可生成。')
+// —— 切回内置「当前音色」 ——
+// 之前只改内存里的 voice_card_id/voice_profile_id：从不落盘（这两个字段既不在
+// 自动保存签名里，也会被 PUT /config 忽略），于是「切换成功」刷新就回滚，
+// 后端还继续拿旧卡做删除守卫。现在走后端的解绑端点，并以返回的 config 为准。
+const resettingVoice = ref(false)
+
+async function useSystemVoice() {
+  if (resettingVoice.value) return
+  resettingVoice.value = true
+  try {
+    const data = await resetCurrentVoiceCard()
+    await loadConfig()
+    await loadVoiceOptions()
+    toast.success(data.message)
     setPage('workbench')
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) {
+      // 旧后端没有这条路由：明确说「版本不匹配」，不要静默只改内存。
+      toast.error('当前后端版本较早，不支持「停止使用声线卡」；请更新并重启后端后重试。')
+    } else {
+      toast.error(error instanceof Error ? error.message : String(error))
+    }
+  } finally {
+    resettingVoice.value = false
+  }
+}
+
+function useVoice(entry: Entry) {
+  cancelDelete()
+  if (entry.kind === 'system') {
+    void useSystemVoice()
     return
   }
   void activateCard(entry.data)
 }
 
 async function activateCard(entry: CardEntry) {
+  cancelDelete()
   activating.value = entry.key
   try {
     const data = await activateVoiceCard(entry.key)
@@ -126,7 +164,7 @@ async function activateCard(entry: CardEntry) {
 
 // —— 0e 遗留补齐：停用 / 恢复（PATCH /api/voice-cards/{id}） ——
 async function toggleCardStatus(entry: CardEntry) {
-  console.debug('[xianghua] toggle status click:', entry.key, '→', entry.retired ? 'active' : 'retired')
+  cancelDelete()
   patching.value = entry.key
   try {
     const data = await patchVoiceCard(entry.key, { status: entry.retired ? 'active' : 'retired' })
@@ -139,31 +177,38 @@ async function toggleCardStatus(entry: CardEntry) {
   }
 }
 
-// —— 删除声线卡：两步确认（与「清空记录」同款交互），永久删除卡片目录 ——
-const deleteConfirm = ref('')
+// —— 删除声线卡：两段确认（待确认态由 deleteConfirm 统一管理：超时复位、
+// 展开详情/切换其它卡/离开页面都会 cancel），永久删除卡片目录 ——
+const {
+  armed: armedDeleteKey,
+  arm: armDelete,
+  cancel: cancelDelete,
+} = useDeleteConfirm()
 const deleting = ref('')
-async function deleteCard(entry: CardEntry) {
-  console.debug('[xianghua] delete click:', entry.key, entry.name,
-    '| confirm state:', deleteConfirm.value, '| current:', entry.current)
-  if (deleteConfirm.value !== entry.key) {
-    deleteConfirm.value = entry.key
-    toast.error('删除不可恢复。再点一次「删除」确认；取消就点别处或「详情」。')
-    console.debug('[xianghua] delete → awaiting second confirm for', entry.key)
-    return
-  }
-  deleteConfirm.value = ''
+
+function deleteCard(entry: CardEntry) {
+  // 第一下只进入待确认态；第二下必须点行内那颗「确认删除」按钮才真删。
+  armDelete(entry.key)
+  toast.error('删除不可恢复：请点「确认删除」，或点「取消」放弃（6 秒后自动取消）。')
+}
+
+async function confirmDeleteCard(entry: CardEntry) {
+  if (!isDeleteArmed(entry.key) || deleting.value) return
+  cancelDelete()
   deleting.value = entry.key
   try {
     const data = await deleteVoiceCard(entry.key)
-    console.debug('[xianghua] delete ok:', entry.key, data.message)
     await loadVoiceOptions()
     toast.success(data.message)
   } catch (error) {
-    console.error('[xianghua] delete failed:', entry.key, error)
     toast.error(error instanceof Error ? error.message : String(error))
   } finally {
     deleting.value = ''
   }
+}
+
+function isDeleteArmed(key: string) {
+  return armedDeleteKey.value === key
 }
 
 // —— 新建声音 ——
@@ -363,6 +408,17 @@ onUnmounted(() => {
           <div class="vc-foot">
             <span v-if="entry.data.current" class="cur-tag">当前使用</span>
             <button
+              v-if="entry.data.current"
+              class="mini"
+              type="button"
+              :disabled="resettingVoice"
+              title="解绑当前声线卡，回到配置里的参考音（卡片与参考音都保留）"
+              @click="useSystemVoice()"
+            >
+              {{ resettingVoice ? '处理中…' : '停止使用' }}
+            </button>
+            <button
+              v-else
               class="mini"
               type="button"
               :disabled="activating === entry.data.key || entry.data.retired || !entry.data.card.timbre_available"
@@ -382,14 +438,27 @@ onUnmounted(() => {
             >
               {{ patching === entry.data.key ? '处理中…' : entry.data.retired ? '恢复' : '停用' }}
             </button>
+            <!-- 两段式删除：第一下进入待确认，第二下必须点行内「确认删除」 -->
+            <template v-if="isDeleteArmed(entry.data.key)">
+              <button
+                class="btn-ghost danger"
+                type="button"
+                :disabled="deleting === entry.data.key"
+                @click="confirmDeleteCard(entry.data)"
+              >
+                {{ deleting === entry.data.key ? '删除中…' : '确认删除' }}
+              </button>
+              <button class="btn-ghost" type="button" @click="cancelDelete()">取消</button>
+            </template>
             <button
+              v-else
               class="btn-ghost danger"
               type="button"
               :disabled="deleting === entry.data.key || entry.data.current"
-              :title="entry.data.current ? '正在用于合成；先「用于合成」其他声音再删除' : ''"
+              :title="entry.data.current ? '正在用于合成；先「用于合成」其他声音再删除' : '删除不可恢复，需再确认一次'"
               @click="deleteCard(entry.data)"
             >
-              {{ deleting === entry.data.key ? '删除中…' : deleteConfirm === entry.data.key ? '再点一次确认' : '删除' }}
+              {{ deleting === entry.data.key ? '删除中…' : '删除' }}
             </button>
           </div>
         </div>
@@ -406,7 +475,15 @@ onUnmounted(() => {
           </div>
           <div class="vc-foot">
             <button class="btn-ghost" type="button" @click="setPage('wizard')">另存为声线卡</button>
-            <button class="btn-ghost" type="button" @click="useVoice(entry)">用于合成</button>
+            <button
+              class="btn-ghost"
+              type="button"
+              :disabled="resettingVoice"
+              :title="config.voice_card_id ? '解绑当前声线卡，回到配置里的参考音（卡片与参考音都保留）' : '当前没有绑定声线卡'"
+              @click="useVoice(entry)"
+            >
+              {{ resettingVoice ? '切换中…' : config.voice_card_id ? '停止使用声线卡' : '用于合成' }}
+            </button>
           </div>
         </div>
       </template>
@@ -418,21 +495,21 @@ onUnmounted(() => {
     </div>
     <div class="src">
       <div class="src-col">
-        <span class="lbl">upload</span>
-        <h4>一段自然说话录音</h4>
-        <p>上传一段自然说话的音频，自动切片、转写、选参考片段，确认后存为声线卡。</p>
-        <button class="go" type="button" @click="setPage('wizard')">开始 →</button>
+        <span class="lbl">upload · 快</span>
+        <h4>一段录音 · 免训练即用</h4>
+        <p>上传一段<b>你自己</b>说的话（10 秒以上就行）→ 自动挑出最清晰的片段做声线底子 → 确认后立即可合成。<b>不训练，约 1 分钟出声</b>；想更像，之后随时进工坊补训练。</p>
+        <button class="go" type="button" @click="setPage('wizard')">上传录音 →</button>
       </div>
       <div class="src-col">
-        <span class="lbl">separate</span>
-        <h4>多人素材分离</h4>
-        <p>多人素材进入声音工作坊，自动分清谁在何时说话，选一个人建声并训练。</p>
-        <button class="go" type="button" @click="setPage('workshop')">进入声音工作坊 →</button>
+        <span class="lbl">separate · 慢但更像</span>
+        <h4>多人录音 · 进工坊训练</h4>
+        <p>会议、播客、剧情里有好几个人说话？上传后自动分清<b>谁在什么时候说话</b>，选一个人进「声音工坊」：<b>校对台词 → 训练模型（数十分钟）</b> → 得到更稳定的专属声线。</p>
+        <button class="go" type="button" @click="setPage('workshop')">进入声音工坊 →</button>
       </div>
       <div class="src-col">
         <span class="lbl">import</span>
         <h4>导入已训练模型</h4>
-        <p>训练完成后在工作坊「完成」一步扫描启用；暂不支持手动导入。</p>
+        <p>在工作坊「训练」完成后，这里会自动扫描启用你练出的模型；暂不支持从外部手动导入文件。</p>
         <span class="go dim" title="训练完成后在工作坊「完成」一步扫描启用">暂不可手动导入</span>
       </div>
     </div>
@@ -482,6 +559,11 @@ onUnmounted(() => {
           <button class="btn-primary" type="button" :disabled="converting" @click="convertSelected">{{ converting ? `转换中 ${convertProgress}%` : '开始转换' }}</button>
           <button class="mini" type="button" @click="releaseVram">释放显存</button>
         </div>
+        <!-- 两条用户必须知道的显存事实：此前常量已定义但从未渲染（2026-12 补上）。 -->
+        <div class="tool-notes">
+          <p>{{ TIMBRE_VRAM_CONFLICT_NOTE }}</p>
+          <p>{{ TIMBRE_AUTO_RELEASE_NOTE }}</p>
+        </div>
         <div v-if="converting" style="display:flex;align-items:center;gap:8px;margin-top:4px">
           <span class="gen-progress" style="height:4px"><span :style="{ width: `${convertProgress}%` }"></span></span>
           <span class="mono" style="font-size:10.5px;color:var(--text3)">{{ convertStage }}</span>
@@ -504,12 +586,12 @@ onUnmounted(() => {
         <div class="mb">
           <button class="opt" type="button" @click="setPage('wizard'); createOpen = false">
             <span class="oi"><svg class="ic sm" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z" /><path d="M19 10v2a7 7 0 0 1-14 0v-2" /></svg></span>
-            <span><b>一段自然说话录音</b><span class="d">访谈、播客、语音备忘都行 —— 自动切片、质检、转写，确认后存为一张声线卡。</span></span>
+            <span><b>一段录音 · 免训练即用</b><span class="d">说一段话就行：不训练，确认后立即成为可合成的声线卡；想更像，之后可进工坊补训练。</span></span>
             <svg class="ic sm go" viewBox="0 0 24 24"><path d="M9 18l6-6-6-6" /></svg>
           </button>
           <button class="opt" type="button" @click="setPage('workshop'); createOpen = false">
             <span class="oi"><svg class="ic sm" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5" /><path d="M2.5 20a6.5 6.5 0 0 1 13 0" /><circle cx="17.5" cy="9.5" r="2.5" /><path d="M15.5 14.5a5 5 0 0 1 6 4.9" /></svg></span>
-            <span><b>多人素材，分离某人声音</b><span class="d">会议、剧里有多个说话人？自动分清谁在何时说话，选一个人建声并训练。</span></span>
+            <span><b>多人录音 · 进工坊训练</b><span class="d">会议、剧里有多个说话人？自动分清谁在何时说话，选一人进「声音工坊」：校对 → 训练 → 得到专属声线。</span></span>
             <svg class="ic sm go" viewBox="0 0 24 24"><path d="M9 18l6-6-6-6" /></svg>
           </button>
           <button class="opt" type="button" disabled title="训练完成后在工作坊「完成」一步扫描启用；暂不支持手动导入。">
@@ -588,6 +670,9 @@ onUnmounted(() => {
 .tool-field{display:flex;align-items:center;gap:8px;font-size:12px}
 .tool-field .k{width:60px;color:var(--text2);flex:none}
 .tool-field select,.tool-field input[type="file"]{flex:1;height:30px;border:1px solid var(--border);border-radius:var(--rs);background:var(--surface);padding:0 9px;font:inherit;font-size:12px;color:var(--text)}
+/* 显存提示：低饱和小字，和操作区分开但留在工具内 */
+.tool-notes{display:grid;gap:3px;margin-top:2px}
+.tool-notes p{font-size:11px;line-height:1.65;color:var(--text3)}
 @media (max-width:900px){.vc-grid{grid-template-columns:1fr 1fr}.src{grid-template-columns:1fr}.src-col{border-left:none;border-top:1px solid var(--border)}.src-col:first-child{border-top:none}}
 @media (max-width:600px){.vc-grid{grid-template-columns:1fr}}
 </style>

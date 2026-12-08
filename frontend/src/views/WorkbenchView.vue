@@ -101,17 +101,22 @@ function outputFor(lineIndex: number): (typeof synthesis.outputs.value)[number] 
   return index >= 0 ? synthesis.outputs.value[index] ?? null : null
 }
 
-type LineState = 'idle' | 'done' | 'warn' | 'failed' | 'generating' | 'queued'
+type LineState = 'idle' | 'done' | 'warn' | 'failed' | 'generating' | 'retrying' | 'queued'
 
 function stateFor(lineIndex: number): LineState {
   const position = speech.value.findIndex((line) => line.index === lineIndex)
+  const retryIndex = synthesis.retryingIndex.value
+  // 重试进行中：被重试的那一行必须先于旧结果判断，否则它一直显示上一次的
+  // 「合成失败」，看不出重试已经开始。
+  if (retryIndex !== null && mappedOutputIndex(lineIndex) === retryIndex) return 'retrying'
   const output = outputFor(lineIndex)
   if (output) {
     if (output.error) return 'failed'
     if (output.warning) return 'warn'
     return 'done'
   }
-  if (synthesis.busy.value && synthesis.job.value) {
+  // 单行重试的任务只有 1 行，不能用它的 current 去标记整集的其它行。
+  if (retryIndex === null && synthesis.busy.value && synthesis.job.value) {
     if (position >= 0 && position === Number(synthesis.job.value.current || 0) - 1) return 'generating'
     if (position >= 0 && position < Number(synthesis.job.value.current || 0)) return 'queued'
     if (position >= Number(synthesis.job.value.current || 0)) return 'queued'
@@ -127,6 +132,13 @@ const pendingCount = computed(() => speech.value.filter((line) => {
 async function generate() {
   if (synthesis.busy.value) return
   if (!scriptText.value.trim()) return
+  // 参考音缺失时后端会直接 400（不创建任务）。先给一句能行动的话，
+  // 不把一次注定失败的请求发出去——用户看到的应该是「去建档」，不是满屏红字。
+  // 配置还没读回来时不抢答（让后端的 400 文案兜底），避免启动瞬间误报。
+  if (configStore.loaded.value && !configStore.voiceConfigured.value) {
+    toast.error('还没有可用参考音，请先到声音库建档。')
+    return
+  }
   drafts.value = draftsStore.add(scriptText.value)
   exportResult.value = null
   synthesis.clearResults()
@@ -139,7 +151,9 @@ const exporting = ref(false)
 const exportResult = ref<EpisodeExportResult | null>(null)
 
 async function exportEpisode() {
-  const jobId = synthesis.job.value?.job_id
+  // 必须用最初那次整集任务：单句重试会另起一个 1 行任务并覆盖 job.value，
+  // 用 job.value.job_id 导出的会是"只有被重试那一句"的整集，SRT/音轨被静默截断。
+  const jobId = synthesis.exportJobId.value
   if (!jobId || exporting.value) return
   exporting.value = true
   try {
@@ -152,7 +166,15 @@ async function exportEpisode() {
   }
 }
 
-const canExport = computed(() => synthesis.job.value?.status === 'done' && !synthesis.busy.value)
+// 导出入口条件（与后端对齐）：任务已结束（done / cancelled / failed）且确实有
+// 可交付音频。后端现在允许取消或部分失败的任务导出已完成的部分，所以不能再要求
+// status === 'done'；全失败（completed=0）任务则不该亮起（点下去只有 400）。
+const EXPORTABLE_EPISODE_STATUSES = new Set(['done', 'cancelled', 'failed'])
+const canExport = computed(() => (
+  EXPORTABLE_EPISODE_STATUSES.has(synthesis.episodeStatus.value)
+  && !synthesis.busy.value
+  && synthesis.hasDeliverableOutputs.value
+))
 
 async function retryLine(lineIndex: number) {
   const line = lines.value[lineIndex]
@@ -195,6 +217,12 @@ function clearScript() {
 
 function restoreDraft(text: string) {
   setLinesFromText(text)
+}
+
+/** 清除草稿要连 localStorage 一起清：只清组件内的 ref，刷新后草稿会全部回来。 */
+function clearDrafts() {
+  draftsStore.clear()
+  drafts.value = []
 }
 
 function onLineKeydown(event: KeyboardEvent, index: number) {
@@ -397,6 +425,8 @@ const estimatedSeconds = computed(() => Math.max(5, Math.round(charCount.value *
 // —— 生成条 meta：行数 · 预计时长 · GPU/预热状态 ——
 const engineMeta = computed(() => {
   if (synthesis.busy.value) return 'GPU 合成中'
+  // 引擎根目录换了但进程还在跑旧环境：合成一定失败，先说清原因。
+  if (synthesis.restartRequired.value) return '引擎已切换，需重启生效'
   const status = synthesis.readiness.value.status
   if (status === 'ready') return 'GPU 空闲'
   if (status === 'warming') return '引擎预热中…'
@@ -419,6 +449,15 @@ function queuePos(lineIndex: number) {
   return speech.value.findIndex((line) => line.index === lineIndex) + 1
 }
 
+/**
+ * 行内百分比：优先用语义 token 估算的当前行进度（每行合成期间也会动），
+ * 没有 token 事件时回落到整集 completed/total，绝不再假装「0% 卡住」。
+ */
+function linePercent(): number {
+  const estimated = synthesis.currentLinePercent.value
+  return typeof estimated === 'number' ? estimated : synthesis.progress.value
+}
+
 // —— 顶部声音行（D 稿 voice-row）：当前声线卡 + 参考音状态 ——
 const voiceName = computed(() => {
   const card = voices.cards.value.find((item) => item.voice_id === config.voice_profile_id)
@@ -436,7 +475,7 @@ const refBasename = computed(() => (config.ref_audio || '').split(/[\\/]/).pop()
         <span class="lbl">声音</span>
         <span class="voice-chip">
           <b>{{ voiceName }}</b>
-          <span class="tag" :class="refOk ? 'tag-ink' : 'warn'">{{ refOk ? '可用' : '未配参考音' }}</span>
+          <span class="tag" :class="refOk ? 'tag-ink' : 'warn'">{{ refOk ? '可用' : '参考音缺失' }}</span>
           <span class="voice-meta mono">{{ refOk ? refBasename : '去声音库建档' }}</span>
         </span>
         <button class="alink" type="button" @click="setPage('voices')">声音库 →</button>
@@ -456,11 +495,20 @@ const refBasename = computed(() => (config.ref_audio || '').split(/[\\/]/).pop()
           <button v-if="canExport" class="alink" type="button" :disabled="exporting" title="导出 episode.srt 字幕与整集音轨" @click="exportEpisode">
             {{ exporting ? '导出中…' : '导出整集' }}
           </button>
+          <span v-if="canExport && synthesis.exportJobMismatch.value" class="fmeta" title="单句重试会另起单行任务；整集导出仍按首次生成的任务打包，重试的那一句不会并入。">
+            整集按首次任务打包
+          </span>
           <template v-if="exportResult">
             <a class="alink" :href="exportResult.srt_url" download>SRT</a>
             <a v-if="exportResult.full_url" class="alink" :href="exportResult.full_url" download>音轨</a>
           </template>
-          <button class="alink" type="button" @click="clearScript">清空</button>
+          <button
+            class="alink"
+            type="button"
+            :disabled="synthesis.busy.value"
+            :title="synthesis.busy.value ? '任务仍在后台运行，完成后才能清空' : '清空台词与本次结果'"
+            @click="clearScript"
+          >清空</button>
         </span>
       </div>
 
@@ -519,11 +567,11 @@ const refBasename = computed(() => (config.ref_audio || '').split(/[\\/]/).pop()
               </span>
             </div>
 
-            <!-- 生成中：实时进度细条 -->
-            <div v-else-if="stateFor(index) === 'generating'" class="line-result">
-              <span class="tag mut">生成中</span>
-              <span class="gen-progress line-prog"><span :style="{ width: `${synthesis.progress.value}%` }"></span></span>
-              <span class="fmeta">{{ synthesis.progress.value }}% · {{ phaseText }}</span>
+            <!-- 生成中：实时进度细条（行内百分比来自 SSE 语义 token 估算） -->
+            <div v-else-if="stateFor(index) === 'generating' || stateFor(index) === 'retrying'" class="line-result">
+              <span class="tag mut">{{ stateFor(index) === 'retrying' ? '重新生成中' : '生成中' }}</span>
+              <span class="gen-progress line-prog"><span :style="{ width: `${linePercent()}%` }"></span></span>
+              <span class="fmeta">{{ linePercent() }}% · {{ phaseText }}</span>
             </div>
 
             <!-- 排队中 -->
@@ -556,7 +604,13 @@ const refBasename = computed(() => (config.ref_audio || '').split(/[\\/]/).pop()
         <button v-for="draft in drafts.slice(0, 3)" :key="draft.id" class="draft-chip" type="button" :title="draft.text" @click="restoreDraft(draft.text)">
           {{ draft.text.slice(0, 14) }}{{ draft.text.length > 14 ? '…' : '' }}
         </button>
-        <button class="alink" type="button" @click="drafts = []">清除</button>
+        <button class="alink" type="button" @click="clearDrafts">清除</button>
+      </div>
+
+      <!-- 参考音缺失：生成前的可行动提示（不是把按钮禁用掉的哑巴状态） -->
+      <div v-if="configStore.loaded.value && !refOk" class="voice-block">
+        <span>还没有可用参考音，生成会被后端拒绝。</span>
+        <button class="mini" type="button" @click="setPage('voices')">去声音库建档 →</button>
       </div>
 
       <!-- 生成条 -->
@@ -572,6 +626,7 @@ const refBasename = computed(() => (config.ref_audio || '').split(/[\\/]/).pop()
             type="button"
             @click="synthesis.retryWarmup()"
           >重试预热</button>
+          <span v-if="synthesis.restartRequired.value" class="gfail">· 重启应用后生效</span>
           <span class="kbd-hint"><kbd>Ctrl</kbd>+<kbd>Enter</kbd></span>
         </span>
         <button class="gen" type="button" :disabled="synthesis.busy.value || !scriptText.trim()" @click="generate">
@@ -655,6 +710,7 @@ const refBasename = computed(() => (config.ref_audio || '').split(/[\\/]/).pop()
 .draft-chip:hover{border-color:var(--border2);color:var(--text)}
 
 /* —— 生成条（D .gen-bar / .gen） —— */
+.voice-block{display:flex;align-items:center;gap:10px;margin-top:18px;padding:9px 12px;border:1px solid var(--warn-bd);background:var(--warn-bg);border-radius:var(--r);font-size:12.5px;color:var(--text2);flex-wrap:wrap}
 .gen-bar{display:flex;align-items:center;gap:20px;margin-top:26px;padding:20px 0 4px;border-top:1px solid var(--border);flex-wrap:wrap}
 .gmeta{display:inline-flex;align-items:center;gap:10px;font-family:var(--mono);font-size:11.5px;color:var(--text3);flex-wrap:wrap}
 .gfail{color:var(--err)}

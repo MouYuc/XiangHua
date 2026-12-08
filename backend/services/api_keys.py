@@ -11,16 +11,16 @@ limit, which is the acceptable trade-off for a file-backed registry).
 from __future__ import annotations
 
 import hashlib
-import json
-import os
+import hmac
 import secrets
 import threading
 import time
-import uuid
 from collections import deque
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+from backend.infra import jsonstore
 
 _TOKEN_PREFIX = "xh_"
 _TOKEN_HEX_LENGTH = 24
@@ -48,36 +48,58 @@ class ApiKeyRegistry:
         self._lock = threading.RLock()
         # key_id -> deque[monotonic timestamps] of accepted requests
         self._rpm_windows: dict[str, deque[float]] = {}
+        # Shared atomic/locked persistence. A corrupt registry is quarantined as
+        # ``api_keys.json.corrupt-<ts>`` instead of being read as "no keys" and
+        # then overwritten by the next create_key call.
+        self._store = jsonstore.JsonStore(
+            self.path,
+            default=lambda: {"keys": [], "usage": {}},
+            expose_version=False,
+            validate=lambda payload: isinstance(payload, dict),
+        )
 
     # ---------------------------------------------------------------- storage
 
-    def _load(self) -> dict[str, Any]:
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {"keys": [], "usage": {}}
+    @staticmethod
+    def _normalize(data: Any) -> dict[str, Any]:
         if not isinstance(data, dict):
-            return {"keys": [], "usage": {}}
+            data = {}
         if not isinstance(data.get("keys"), list):
             data["keys"] = []
         if not isinstance(data.get("usage"), dict):
             data["usage"] = {}
         return data
 
-    def _save_atomic(self, data: dict[str, Any]) -> None:
-        # Unique tmp name + os.replace + short PermissionError backoff, the
-        # same Windows-safe pattern used across the config writers.
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(f"{self.path.name}.tmp-{uuid.uuid4().hex[:8]}")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        for attempt in range(6):
-            try:
-                os.replace(tmp, self.path)
-                return
-            except PermissionError:
-                if attempt == 5:
-                    raise
-                time.sleep(0.05 * (attempt + 1))
+    def _load(self) -> dict[str, Any]:
+        try:
+            return self._normalize(self._store.read())
+        except (jsonstore.StoreCorruptError, jsonstore.StoreUnavailableError) as exc:
+            # Fail closed with a user-actionable message: treating an unreadable
+            # registry as "no keys" would 401 every tenant and let the next
+            # write erase the real one.
+            raise ApiKeyError(
+                "API Key 注册表暂时不可读（被占用或文件损坏），原文件不会被覆盖，请稍后重试。"
+            ) from exc
+
+    def _update(self, mutator: Any) -> tuple[dict[str, Any], bool]:
+        """Read-modify-write under the store's path lock; returns (data, changed)."""
+        result = {"changed": False}
+
+        def wrapped(current: Any) -> Any:
+            current = self._normalize(current)
+            updated = mutator(current)
+            if updated is None:
+                return None
+            result["changed"] = True
+            return updated
+
+        try:
+            data = self._normalize(self._store.update(wrapped))
+        except (jsonstore.StoreCorruptError, jsonstore.StoreUnavailableError) as exc:
+            raise ApiKeyError(
+                "API Key 注册表暂时无法保存（被占用或不可读），请稍后重试。"
+            ) from exc
+        return data, bool(result["changed"])
 
     # ----------------------------------------------------------------- keys
 
@@ -110,9 +132,7 @@ class ApiKeyRegistry:
             "created_at": _now_iso(),
         }
         with self._lock:
-            data = self._load()
-            data["keys"].append(record)
-            self._save_atomic(data)
+            self._update(lambda data: data["keys"].append(record) or data)
         public = dict(record)
         public.pop("key_hash")
         public["token"] = token
@@ -128,7 +148,8 @@ class ApiKeyRegistry:
         for record in data["keys"]:
             if not isinstance(record, dict):
                 continue
-            if record.get("key_hash") == token_hash:
+            stored_hash = str(record.get("key_hash") or "")
+            if stored_hash and hmac.compare_digest(stored_hash, token_hash):
                 public = dict(record)
                 public.pop("key_hash", None)
                 return public
@@ -138,8 +159,9 @@ class ApiKeyRegistry:
 
     def check_and_count(self, key_id: str) -> tuple[bool, str]:
         """Rate-limit and quota-check one request, counting it when accepted."""
-        with self._lock:
-            data = self._load()
+        outcome = {"ok": False, "reason": ""}
+
+        def mutate(data: dict[str, Any]):
             record = next(
                 (
                     item
@@ -149,7 +171,8 @@ class ApiKeyRegistry:
                 None,
             )
             if record is None:
-                return False, "API Key 不存在。"
+                outcome["reason"] = "API Key 不存在。"
+                return None
             today = _today()
             stored_usage = data["usage"].get(key_id)
             if not isinstance(stored_usage, dict) or stored_usage.get("date") != today:
@@ -161,36 +184,45 @@ class ApiKeyRegistry:
                 window.popleft()
             rpm_limit = int(record.get("rpm_limit") or 0)
             if rpm_limit > 0 and len(window) >= rpm_limit:
-                return False, f"每分钟请求数已达上限 {rpm_limit}。"
+                outcome["reason"] = f"每分钟请求数已达上限 {rpm_limit}。"
+                return None
             daily_request_quota = int(record.get("daily_request_quota") or 0)
             if (
                 daily_request_quota > 0
                 and int(stored_usage.get("requests") or 0) >= daily_request_quota
             ):
-                return False, f"今日请求数已达配额 {daily_request_quota}，明天重置。"
+                outcome["reason"] = f"今日请求数已达配额 {daily_request_quota}，明天重置。"
+                return None
 
             window.append(now)
             stored_usage["requests"] = int(stored_usage.get("requests") or 0) + 1
             data["usage"][key_id] = stored_usage
-            self._save_atomic(data)
-            return True, ""
+            outcome["ok"] = True
+            return data
+
+        with self._lock:
+            self._update(mutate)
+        return bool(outcome["ok"]), str(outcome["reason"])
 
     def record_chars(self, key_id: str, count: int) -> None:
         """Accumulate synthesised character usage for one key."""
-        with self._lock:
-            data = self._load()
+
+        def mutate(data: dict[str, Any]):
             if not any(
                 isinstance(item, dict) and item.get("key_id") == key_id
                 for item in data["keys"]
             ):
-                return
+                return None
             today = _today()
             stored_usage = data["usage"].get(key_id)
             if not isinstance(stored_usage, dict) or stored_usage.get("date") != today:
                 stored_usage = {"date": today, "requests": 0, "chars": 0}
             stored_usage["chars"] = int(stored_usage.get("chars") or 0) + max(0, int(count))
             data["usage"][key_id] = stored_usage
-            self._save_atomic(data)
+            return data
+
+        with self._lock:
+            self._update(mutate)
 
     def list_keys(self) -> list[dict[str, Any]]:
         """Public key rows (no hashes) with today's usage attached."""
@@ -212,20 +244,25 @@ class ApiKeyRegistry:
         key_id = str(key_id or "").strip()
         if not key_id:
             return False
-        with self._lock:
-            data = self._load()
+        removed = {"value": False}
+
+        def mutate(data: dict[str, Any]):
             remaining = [
                 item
                 for item in data["keys"]
                 if not (isinstance(item, dict) and item.get("key_id") == key_id)
             ]
             if len(remaining) == len(data["keys"]):
-                return False
+                return None
             data["keys"] = remaining
             data["usage"].pop(key_id, None)
+            removed["value"] = True
+            return data
+
+        with self._lock:
+            self._update(mutate)
             self._rpm_windows.pop(key_id, None)
-            self._save_atomic(data)
-            return True
+        return bool(removed["value"])
 
     def usage(self, key_id: str) -> dict[str, Any]:
         """Return today's counters for ``key_id`` (zeros for unknown keys)."""

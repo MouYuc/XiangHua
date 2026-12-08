@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { clearHistory, fetchHistory, type HistoryEntry } from '@/lib/api'
+import { formatDuration } from '@/lib/format'
 import { useToast } from '@/composables/useToast'
 import { usePage } from '@/composables/usePage'
 import AudioPlayer from '@/components/AudioPlayer.vue'
@@ -118,7 +119,7 @@ onMounted(() => {
               <span class="fname" :class="{ dim: !playable(entry) }" :title="entry.text">{{ entry.name || '未命名' }}</span>
               <span v-if="entry.text" class="line-text">{{ entry.text }}</span>
             </td>
-            <td class="mono len">—</td>
+            <td class="mono len">{{ formatDuration(entry.duration) }}</td>
             <td>
               <span v-if="playable(entry)" class="tag ink">已完成</span>
               <template v-else>

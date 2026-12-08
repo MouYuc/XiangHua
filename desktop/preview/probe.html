@@ -1,0 +1,30 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>probe</title></head>
+<body style="margin:0;font:12px monospace;background:#fff">
+<iframe id="f" src="/" style="width:100vw;height:100vh;border:0"></iframe>
+<pre id="out" style="position:fixed;top:4px;left:4px;background:#fff;z-index:9999"></pre>
+<script>
+const f = document.getElementById('f');
+f.onload = () => {
+  setTimeout(() => {
+    const d = f.contentDocument, w = f.contentWindow;
+    const doc = d.documentElement;
+    const q = (sel) => { const e = d.querySelector(sel); return e ? e.offsetWidth + 'x' + e.offsetHeight : 'none'; };
+    const r = {
+      viewport: w.innerWidth + 'x' + w.innerHeight,
+      docScroll: doc.scrollWidth + 'x' + doc.scrollHeight,
+      docClient: doc.clientWidth + 'x' + doc.clientHeight,
+      appShell: q('.app-shell'),
+      page: q('.page'),
+      content: q('.content'),
+      wb: q('.wb'),
+      wbMain: q('.wb-main'),
+      script: (() => { const e = d.querySelector('.script'); return e ? e.offsetHeight + ' scrollH=' + e.scrollHeight : 'none'; })(),
+      genBar: (() => { const e = d.querySelector('.gen-bar'); return e ? 'top=' + e.offsetTop + ' h=' + e.offsetHeight : 'none'; })(),
+      ins: (() => { const e = d.querySelector('.ins'); return e ? e.offsetHeight + ' scrollH=' + e.scrollHeight : 'none'; })(),
+    };
+    document.getElementById('out').textContent = JSON.stringify(r, null, 1);
+  }, 800);
+};
+</script>
+</body></html>

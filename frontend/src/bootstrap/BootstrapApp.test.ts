@@ -10,6 +10,36 @@ type BridgeApi = {
   enter_app: ReturnType<typeof vi.fn>
 }
 
+/** 聚合段 mock（融合版契约：rows 唯一真相源）。 */
+function mkAgg(
+  items: Array<{ key: string; stage: string; present?: boolean; ok?: boolean | null; got?: number; total?: number; error?: string }>,
+  pct = 0,
+  extra: Partial<NonNullable<BootstrapStatus['agg']>> = {},
+): NonNullable<BootstrapStatus['agg']> {
+  return {
+    pct,
+    done_bytes: 0,
+    total_bytes: 0,
+    speed_mbps: null,
+    eta_min: null,
+    enter_ready: false,
+    blockers: [],
+    free_bytes: 0,
+    items: items.map((i) => ({
+      key: i.key,
+      label: i.key,
+      stage: i.stage,
+      present: i.present ?? false,
+      ok: i.ok ?? null,
+      got: i.got ?? 0,
+      total: i.total ?? 0,
+      note: '',
+      error: i.error ?? '',
+    })),
+    ...extra,
+  }
+}
+
 function makeBridge(): BridgeApi {
   return {
     win_min: vi.fn(async () => ({ ok: true })),
@@ -25,6 +55,7 @@ type World = {
   installCalls: string[]
   downloadCalls: string[]
   enterCalls: string[]
+  retryCalls: string[]
   installPostOk: boolean
 }
 
@@ -42,6 +73,15 @@ function installFetch(world: World) {
     if (path.includes('/api/bootstrap/deps/install')) {
       world.installCalls.push(path)
       return { ok: world.installPostOk, status: world.installPostOk ? 200 : 500, json: async () => ({}), text: async () => 'boom' } as Response
+    }
+    if (path.includes('/api/bootstrap/backend/retry')) {
+      world.retryCalls.push(path)
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, ready: true, port: 7861, error: '' }),
+        text: async () => '',
+      } as Response
     }
     if (path.includes('/download')) {
       world.downloadCalls.push(path)
@@ -91,11 +131,13 @@ describe('BootstrapApp', () => {
         deps: { missing: ['torch'], stage: 'idle', lines: [], error: "" },
         assets: [],
         backend: { ready: false, port: null },
+        agg: mkAgg([{ key: 'deps', stage: 'idle' }]),
       },
       statusOk: true,
       installCalls: [],
       downloadCalls: [],
       enterCalls: [],
+      retryCalls: [],
       installPostOk: true,
     }
     installFetch(world)
@@ -107,24 +149,30 @@ describe('BootstrapApp', () => {
     expect(world.installCalls).toHaveLength(1)
 
     // 安装已开跑：status 翻到 running（换新对象以触发响应式），再跑 12+ 轮（12 秒）也不该再发 install
-    world.status = { ...world.status, deps: { ...world.status.deps, stage: 'running' } }
+    world.status = {
+      ...world.status,
+      deps: { ...world.status.deps, stage: 'running' },
+      agg: mkAgg([{ key: 'deps', stage: 'running' }], 50),
+    }
     await vi.advanceTimersByTimeAsync(12_000)
     await wrapper.vm.$nextTick()
     expect(world.installCalls).toHaveLength(1)
-    expect(wrapper.text()).toContain('安装中')
+    expect(wrapper.text()).toContain('下载安装中')
   })
 
-  it('deps 自动安装的 POST 失败 → 页面显示失败并给「重试下载安装」入口', async () => {
+  it('deps 自动安装的 POST 失败 → 页面显示失败并给「重试」入口', async () => {
     const world: World = {
       status: {
         deps: { missing: ['torch'], stage: 'idle', lines: ['traceback...'], error: "" },
         assets: [],
         backend: { ready: false, port: null },
+        agg: mkAgg([{ key: 'deps', stage: 'idle' }]),
       },
       statusOk: true,
       installCalls: [],
       downloadCalls: [],
       enterCalls: [],
+      retryCalls: [],
       installPostOk: false,
     }
     installFetch(world)
@@ -136,10 +184,10 @@ describe('BootstrapApp', () => {
 
     expect(world.installCalls).toHaveLength(1)
     expect(wrapper.text()).toContain('失败')
-    expect(wrapper.text()).toContain('重试下载安装')
+    expect(wrapper.text()).toContain('重试')
 
     // 人工重试走同一个 POST
-    const retry = wrapper.findAll('button').find((b) => b.text() === '重试下载安装')
+    const retry = wrapper.findAll('button').find((b) => b.text() === '重试')
     expect(retry).toBeTruthy()
     await retry!.trigger('click')
     await flushPromises()
@@ -157,6 +205,7 @@ describe('BootstrapApp', () => {
       installCalls: [],
       downloadCalls: [],
       enterCalls: [],
+      retryCalls: [],
       installPostOk: true,
     }
     installFetch(world)
@@ -187,6 +236,7 @@ describe('BootstrapApp', () => {
       installCalls: [],
       downloadCalls: [],
       enterCalls: [],
+      retryCalls: [],
       installPostOk: true,
     }
     installFetch(world)
@@ -209,7 +259,7 @@ describe('BootstrapApp', () => {
     expect(wrapper.text()).toContain('窗口创建失败')
   })
 
-  it('assets：present 绿点；idle 给「下载」按钮并 POST 对应 key；running 渲染进度条（GB）', async () => {
+  it('assets：present 就绪；idle 给「下载」按钮并 POST 对应 key；running 显示体积进度', async () => {
     const world: World = {
       status: {
         deps: { missing: [], stage: 'done', lines: [], error: "" },
@@ -219,11 +269,18 @@ describe('BootstrapApp', () => {
           asset('sensevoice', { stage: 'running', got: 1_073_741_824, total: 3_221_225_472, note: '镜像 A' }),
         ],
         backend: { ready: false, port: null },
+        agg: mkAgg([
+          { key: 'deps', stage: 'done', present: true, ok: true },
+          { key: 'ffmpeg', stage: 'done', present: true, ok: true },
+          { key: 'whisper', stage: 'idle' },
+          { key: 'sensevoice', stage: 'running', got: 1_073_741_824, total: 3_221_225_472 },
+        ]),
       },
       statusOk: true,
       installCalls: [],
       downloadCalls: [],
       enterCalls: [],
+      retryCalls: [],
       installPostOk: true,
     }
     installFetch(world)
@@ -233,13 +290,11 @@ describe('BootstrapApp', () => {
     await wrapper.vm.$nextTick()
 
     const text = wrapper.text()
-    expect(text).toContain('已就绪')
-    expect(text).toContain('下载中')
+    expect(text).toContain('就绪')
+    // running 行以体积进度表达状态（琥珀点 + GB），不再有"下载中"字样
     expect(text).toContain('1.00 GB / 3.00 GB')
-    // 进度条填充宽度 33%（内联 style，不在 text() 里）
-    const fill = wrapper.find('.bh-fill, .fill')
-    expect(fill.exists()).toBe(true)
-    expect(fill.attributes('style')).toContain('33%')
+    // 波形进度存在（进度可视化母题），64 根
+    expect(wrapper.findAll('.wave i').length).toBe(64)
 
     const dl = wrapper.findAll('button').find((b) => b.text() === '下载')
     expect(dl).toBeTruthy()
@@ -259,6 +314,7 @@ describe('BootstrapApp', () => {
       installCalls: [],
       downloadCalls: [],
       enterCalls: [],
+      retryCalls: [],
       installPostOk: true,
     }
     installFetch(world)
@@ -285,6 +341,7 @@ describe('BootstrapApp', () => {
       installCalls: [],
       downloadCalls: [],
       enterCalls: [],
+      retryCalls: [],
       installPostOk: true,
     }
     installFetch(world)
@@ -315,6 +372,7 @@ describe('BootstrapApp', () => {
       installCalls: [],
       downloadCalls: [],
       enterCalls: [],
+      retryCalls: [],
       installPostOk: true,
     }
     installFetch(world)
@@ -335,6 +393,199 @@ describe('BootstrapApp', () => {
     expect(document.querySelectorAll('.bh-edge').length).toBe(3)
     wrapper.unmount()
     expect(document.querySelectorAll('.bh-edge').length).toBe(0)
+  })
+
+  // ------------------------------------------------ 2026-12-01 审查修复回归
+
+  it('失败的引擎即使 present 也显示失败 + 给「下载」按钮（不再显示已就绪）', async () => {
+    const world: World = {
+      status: {
+        deps: { missing: [], stage: 'done', lines: [], error: "" },
+        assets: [],
+        backend: { ready: false, port: null },
+        agg: mkAgg(
+          [
+            { key: 'deps', stage: 'done', present: true, ok: true },
+            // 半个身子下载完的引擎：旧判据 present=True，必须让失败态优先
+            { key: 'engine', stage: 'done', present: true, ok: false, error: 'HTTP 404 仓库不存在' },
+          ],
+          60,
+          { pct: 99, blockers: ['引擎 上次下载失败，需要重试'] },
+        ),
+      },
+      statusOk: true,
+      installCalls: [],
+      downloadCalls: [],
+      enterCalls: [],
+      retryCalls: [],
+      installPostOk: true,
+    }
+    installFetch(world)
+    const wrapper = mountApp(makeBridge())
+    await bootBridge(wrapper)
+    await vi.advanceTimersByTimeAsync(0)
+    await wrapper.vm.$nextTick()
+
+    const text = wrapper.text()
+    expect(text).toContain('下载失败')
+    expect(text).not.toContain('已就绪\n')
+    const dl = wrapper.findAll('button').find((b) => b.text() === '下载')
+    expect(dl).toBeTruthy()
+    await dl!.trigger('click')
+    await flushPromises()
+    expect(world.downloadCalls).toEqual(['/api/bootstrap/assets/engine/download'])
+  })
+
+  it('下载成功但本机检不出完整文件（ok=true/present=false）→ 也当问题行并给下载', async () => {
+    const world: World = {
+      status: {
+        deps: { missing: [], stage: 'done', lines: [], error: "" },
+        assets: [],
+        backend: { ready: true, port: 7860 },
+        agg: mkAgg([
+          { key: 'deps', stage: 'done', present: true, ok: true },
+          { key: 'engine', stage: 'done', present: false, ok: true },
+        ], 100, { enter_ready: false, blockers: ['引擎 尚未就绪'] }),
+      },
+      statusOk: true,
+      installCalls: [],
+      downloadCalls: [],
+      enterCalls: [],
+      retryCalls: [],
+      installPostOk: true,
+    }
+    installFetch(world)
+    const wrapper = mountApp(makeBridge())
+    await bootBridge(wrapper)
+    await vi.advanceTimersByTimeAsync(0)
+    await wrapper.vm.$nextTick()
+
+    expect(wrapper.text()).toContain('下载完成但文件不完整')
+    const dl = wrapper.findAll('button').find((b) => b.text() === '下载')
+    expect(dl).toBeTruthy()
+    expect(wrapper.find('#enter').attributes('disabled')).toBeDefined()
+  })
+
+  it('pct=100 但 blocked → 大标题不说「准备就绪」，改为显示 blockers 文案', async () => {
+    const world: World = {
+      status: {
+        deps: { missing: [], stage: 'done', lines: [], error: "" },
+        assets: [],
+        backend: { ready: true, port: 7860 },
+        agg: mkAgg([{ key: 'deps', stage: 'done', present: true, ok: true }], 100, {
+          enter_ready: false,
+          blockers: ['引擎下载源未配置（xianghua.conf 缺少 engine_repo），无法下载引擎'],
+        }),
+      },
+      statusOk: true,
+      installCalls: [],
+      downloadCalls: [],
+      enterCalls: [],
+      retryCalls: [],
+      installPostOk: true,
+    }
+    installFetch(world)
+    const wrapper = mountApp(makeBridge())
+    await bootBridge(wrapper)
+    await vi.advanceTimersByTimeAsync(0)
+    await wrapper.vm.$nextTick()
+
+    const headline = wrapper.find('.headline').text()
+    expect(headline).not.toContain('准备就绪')
+    expect(headline).toContain('还有未完成项')
+    expect(wrapper.text()).toContain('engine_repo')
+    expect(wrapper.find('#enter').attributes('disabled')).toBeDefined()
+  })
+
+  it('后端 error 显示在顶栏 + 「重试启动后端」按钮 POST /backend/retry', async () => {
+    const world: World = {
+      status: {
+        deps: { missing: [], stage: 'done', lines: [], error: "" },
+        assets: [],
+        backend: { ready: false, port: null, error: '无可用端口（7860-7868 均被占用且无活后端）' },
+        agg: mkAgg([{ key: 'deps', stage: 'done', present: true, ok: true }], 100, {
+          enter_ready: false,
+          blockers: ['后端未就绪'],
+        }),
+      },
+      statusOk: true,
+      installCalls: [],
+      downloadCalls: [],
+      enterCalls: [],
+      retryCalls: [],
+      installPostOk: true,
+    }
+    installFetch(world)
+    const wrapper = mountApp(makeBridge())
+    await bootBridge(wrapper)
+    await vi.advanceTimersByTimeAsync(0)
+    await wrapper.vm.$nextTick()
+
+    expect(wrapper.text()).toContain('无可用端口')
+    const retry = wrapper.findAll('button').find((b) => b.text() === '重试启动后端')
+    expect(retry).toBeTruthy()
+    await retry!.trigger('click')
+    await flushPromises()
+    expect(world.retryCalls).toEqual(['/api/bootstrap/backend/retry'])
+  })
+
+  it('数据根剩余空间不足 → 顶部中文提示 + 禁用「全部下载」', async () => {
+    const world: World = {
+      status: {
+        deps: { missing: [], stage: 'done', lines: [], error: "" },
+        assets: [],
+        backend: { ready: false, port: null },
+        agg: mkAgg(
+          [{ key: 'engine', stage: 'idle' }],
+          10,
+          { free_bytes: 6 * 1024 ** 3 },   // 只剩 6GB，首启要 17GB
+        ),
+      },
+      statusOk: true,
+      installCalls: [],
+      downloadCalls: [],
+      enterCalls: [],
+      retryCalls: [],
+      installPostOk: true,
+    }
+    installFetch(world)
+    const wrapper = mountApp(makeBridge())
+    await bootBridge(wrapper)
+    await vi.advanceTimersByTimeAsync(0)
+    await wrapper.vm.$nextTick()
+
+    expect(wrapper.text()).toContain('首次准备至少需要约 17 GB')
+    const all = wrapper.findAll('button').find((b) => b.text() === '全部下载')
+    expect(all).toBeTruthy()
+    expect(all!.attributes('disabled')).toBeDefined()
+  })
+
+  it('桥 resolve {ok:false} → 显示壳给的理由（不再静默死点击）', async () => {
+    const world: World = {
+      status: {
+        deps: { missing: [], stage: 'done', lines: [], error: "" },
+        assets: [],
+        backend: { ready: true, port: 7860 },
+      },
+      statusOk: true,
+      installCalls: [],
+      downloadCalls: [],
+      enterCalls: [],
+      retryCalls: [],
+      installPostOk: true,
+    }
+    installFetch(world)
+    const bridge = makeBridge()
+    bridge.enter_app.mockResolvedValueOnce({ ok: false, error: '窗口不存在' })
+    const wrapper = mountApp(bridge)
+    await bootBridge(wrapper)
+    await vi.advanceTimersByTimeAsync(0)
+    await wrapper.vm.$nextTick()
+
+    await wrapper.find('#enter').trigger('click')
+    await flushPromises()
+    await wrapper.vm.$nextTick()
+    expect(wrapper.text()).toContain('窗口不存在')
   })
 })
 

@@ -16,6 +16,7 @@ from typing import Any
 from backend.services.job_registry_common import (
     KIND_MEDIA_ANALYSIS,
     STATUS_DONE,
+    STATUS_RUNNING,
     _clamp_progress,
     _record,
     _text,
@@ -53,7 +54,15 @@ def collect_media(registry: Any) -> list[dict[str, Any]]:
         job = session.get("job")
         if not isinstance(job, dict):
             job = {}
-        status = normalize_status(job.get("status"), kind=KIND_MEDIA_ANALYSIS)
+        raw_status = _text(job.get("status")).lower()
+        # ``idle`` means "nothing has been asked of this session yet" (waiting for
+        # upload / waiting for the user to press 分析). It is not a queued job: the
+        # generic alias maps it to ``queued``, which used to pin a permanent
+        # 「排队中」 row in the task centre that would never start. Such sessions
+        # live on the media page, not in the task centre.
+        if raw_status == "idle":
+            continue
+        status = normalize_status(raw_status, kind=KIND_MEDIA_ANALYSIS)
         progress = _clamp_progress(job.get("progress"))
         if status == STATUS_DONE:
             progress = 1.0
@@ -70,7 +79,7 @@ def collect_media(registry: Any) -> list[dict[str, Any]]:
                 started_at=started_at,
                 updated_at=_text(session.get("updated_at")) or started_at,
                 # 分析支持协作式取消（当前片段结束后停止）
-                cancelable=status == "running",
+                cancelable=status == STATUS_RUNNING,
                 source="backend.services.media_ingest.session.json",
             )
         )

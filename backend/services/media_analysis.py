@@ -70,6 +70,12 @@ class MediaAnalysisMixin:
         if self._embedder is None:
             with self._embed_lock:
                 if self._embedder is None:
+                    if self._checkpoint is None:
+                        raise MediaIngestError(
+                            "说话人验证模型（ERes2NetV2）缺失：未找到 "
+                            "GPT_SoVITS/pretrained_models/sv/ 下的权重，"
+                            "请先在引导页完成引擎与模型下载。"
+                        )
                     from scripts.experiments.speaker_embedding import SpeakerEmbedder
 
                     self._embedder = SpeakerEmbedder(self._checkpoint)
@@ -324,8 +330,12 @@ class MediaAnalysisMixin:
         with _ANALYSIS_LOCK:
             with self._lock:
                 session = self.load(session_id)
-                job = session.get("job") or {}
-                if session_id in _ACTIVE_ANALYSES or job.get("status") == "running":
+                # Only a LIVE worker counts as "already analysing". The persisted
+                # ``job.status`` is a history field: after a backend restart it still
+                # says "running" while no thread exists, and trusting it made a
+                # session permanently un-analysable («这个会话已经在分析中») with no
+                # way out but cancelling a job that was not there.
+                if session_id in _ACTIVE_ANALYSES:
                     raise MediaIngestError("这个会话已经在分析中。")
                 # The registry entry is written in the same critical section as
                 # the job=running marker, so a second request from another

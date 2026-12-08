@@ -28,6 +28,9 @@ const STATUS_LABELS: Record<string, string> = {
   running: '进行中',
   done: '已完成',
   fail: '失败',
+  // 后端（2026-12）把「停止训练」写成 cancelled，不再写成 fail；缺这一条时
+  // statusText() 会把英文原样渲染到页面上。
+  cancelled: '已取消',
 }
 
 const toast = useToast()

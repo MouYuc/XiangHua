@@ -1,13 +1,25 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { api, listLexicon, upsertLexicon, deleteLexicon, type DoctorReport, type LexiconEntry } from '@/lib/api'
+import {
+  api,
+  deleteLexicon,
+  listLexicon,
+  scanEnvironments,
+  selectEnvironment,
+  upsertLexicon,
+  type DoctorReport,
+  type EnvironmentCandidate,
+  type LexiconEntry,
+} from '@/lib/api'
 import { useConfig } from '@/composables/useConfig'
+import { useSynthesis } from '@/composables/useSynthesis'
 import { useTheme } from '@/composables/useTheme'
 import { useToast } from '@/composables/useToast'
 
 const emit = defineEmits<{ (event: 'close'): void }>()
 
-const { config } = useConfig()
+const { config, loadConfig } = useConfig()
+const synthesis = useSynthesis()
 const { theme, reduceMotion, toggleTheme, toggleReduceMotion } = useTheme()
 const toast = useToast()
 
@@ -15,6 +27,42 @@ const scanning = ref(false)
 const envRows = ref<{ name: string; status: string; detail: string; fix: string }[]>([])
 const repairing = ref(false)
 const doctor = ref<DoctorReport | null>(null)
+
+// —— 引擎环境：扫描只报告候选，采纳要显式点「使用这个环境」 ——
+// 旧实现点「重新检测」只会刷新环境行，扫到的候选与推荐全被丢掉，用户除了手改
+// 配置没有任何出路；而 select 之后「需要重启才生效」这件事也完全没显示。
+const candidates = ref<EnvironmentCandidate[]>([])
+const recommended = ref('')
+const selectedRoot = ref('')
+const selecting = ref(false)
+const restartRequired = ref(false)
+
+function normPath(value: string | null | undefined) {
+  return String(value || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
+function samePath(left: string, right: string) {
+  return Boolean(left) && normPath(left) === normPath(right)
+}
+
+async function adoptEnvironment(path: string) {
+  if (!path || selecting.value) return
+  selecting.value = true
+  try {
+    const data = await selectEnvironment(path)
+    envRows.value = data.rows ?? []
+    selectedRoot.value = data.selected || path
+    recommended.value = ''
+    restartRequired.value = Boolean(data.restart_required)
+    await loadConfig()
+    void synthesis.refreshReadiness()
+    toast.success(data.message)
+  } catch (error) {
+    toast.error(error instanceof Error ? error.message : String(error))
+  } finally {
+    selecting.value = false
+  }
+}
 
 /**
  * Engine-root status shown next to the path.
@@ -24,6 +72,7 @@ const doctor = ref<DoctorReport | null>(null)
  * configured or not, scanned or not, and whether the scan reported a problem.
  */
 const rootStatus = computed(() => {
+  if (restartRequired.value) return { tone: 'warn', label: '需重启生效' }
   if (!config.gpt_sovits_root) return { tone: 'warn', label: '未配置' }
   if (scanning.value) return { tone: 'mut', label: '检测中…' }
   if (doctor.value?.summary && !doctor.value.rows.every((row) => row.status === 'ok')) {
@@ -75,9 +124,19 @@ async function removeLexiconEntry(term: string) {
 async function scanEnvironment() {
   scanning.value = true
   try {
-    const data = await api.post<{ rows?: { name: string; status: string; detail: string; fix: string }[] }>('/api/environment/scan')
+    const data = await scanEnvironments()
     envRows.value = data.rows ?? []
-    toast.success('环境检测完成。')
+    candidates.value = data.candidates ?? []
+    recommended.value = data.recommended || ''
+    selectedRoot.value = data.selected || ''
+    restartRequired.value = Boolean(data.restart_required)
+    if (!candidates.value.length) {
+      toast.info('这台机器上没有扫描到其它 GPT-SoVITS 环境。')
+    } else if (recommended.value) {
+      toast.success('检测完成：找到了可切换的环境，点「使用这个环境」才会真正采纳。')
+    } else {
+      toast.success('检测完成。')
+    }
   } catch (error) {
     toast.error(error instanceof Error ? error.message : String(error))
   } finally {
@@ -115,10 +174,18 @@ function statusTag(status: string) {
 
 onMounted(() => {
   void loadLexicon()
+  // 欢迎页/工作台可能已经知道「引擎已切换、需重启」：先把已知状态带进来，
+  // 避免设置页在扫描之前对这件事一无所知。
+  restartRequired.value = synthesis.restartRequired.value
   void (async () => {
     try {
-      const data = await api.get<{ rows: { name: string; status: string; detail: string; fix: string }[] }>('/api/environment')
+      const data = await api.get<{
+        rows: { name: string; status: string; detail: string; fix: string }[]
+        candidates?: EnvironmentCandidate[]
+      }>('/api/environment')
       envRows.value = data.rows ?? []
+      candidates.value = data.candidates ?? []
+      selectedRoot.value = config.gpt_sovits_root || ''
     } catch {
       envRows.value = []
     }
@@ -158,6 +225,28 @@ onMounted(() => {
           </span>
           <button class="mini" type="button" :disabled="scanning" @click="scanEnvironment">{{ scanning ? '检测中…' : '重新检测' }}</button>
         </div>
+        <!-- 扫描结果：候选 + 推荐，采纳要用户点头 -->
+        <div v-if="candidates.length" class="row top">
+          <span class="k">检测到的环境</span>
+          <span class="v env">
+            <span v-for="item in candidates" :key="item.path" class="env-row cand">
+              <span class="mono cand-name" :title="item.path">{{ item.label || item.path }}</span>
+              <span v-if="samePath(item.path, selectedRoot)" class="tag ink">当前</span>
+              <span v-else-if="samePath(item.path, recommended)" class="tag warn">推荐</span>
+              <button
+                v-if="!samePath(item.path, selectedRoot)"
+                class="mini"
+                type="button"
+                :disabled="selecting"
+                :title="item.path"
+                @click="adoptEnvironment(item.path)"
+              >{{ selecting ? '切换中…' : '使用这个环境' }}</button>
+            </span>
+          </span>
+        </div>
+        <p v-if="restartRequired" class="restart-note">
+          引擎已切换，配置已保存；但当前进程仍在使用旧环境。请重启像话（后端服务）后才会真正生效。
+        </p>
       </section>
 
       <section class="sec">
@@ -293,6 +382,24 @@ onMounted(() => {
 }
 .env-row .mini {
   height: 20px;
+}
+.cand-name {
+  font-size: 11px;
+  color: var(--text2);
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.restart-note {
+  margin: 4px 0 2px;
+  padding: 7px 9px;
+  border: 1px solid var(--warn-bd);
+  background: var(--warn-bg);
+  border-radius: var(--r);
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--text2);
 }
 .env-d {
   color: var(--text3);

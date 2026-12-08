@@ -10,12 +10,22 @@ numbers before drawing a conclusion.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
-DEFAULT_ASR_DIR = (
-    Path("GPT-SoVITS/tools/asr/models")
-    / "speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-pytorch"
-)
+
+#: Paraformer 读回模型目录：跟随数据根（XIANGHUA_HOME），未设置回落仓库布局。
+#: 此前是裸相对路径 ``GPT-SoVITS/tools/asr/models``，只在恰好以仓库根为 cwd 时成立。
+def _default_asr_model_dir() -> Path:
+    home = (os.environ.get("XIANGHUA_HOME") or "").strip()
+    base = Path(home).expanduser() if home else Path(__file__).resolve().parents[3]
+    return (
+        base / "GPT-SoVITS" / "tools" / "asr" / "models"
+        / "speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-pytorch"
+    )
+
+
+DEFAULT_ASR_DIR = _default_asr_model_dir()
 
 # Halfwidth punctuation, CJK punctuation, and whitespace.
 _PUNCTUATION = set(

@@ -34,6 +34,7 @@ from backend.domain.text import (
 )
 from backend.infra.gpu import GPU_ARBITER, GpuBusyTimeout
 from backend.infra.logging import get_logger
+from backend.infra.nltk_data import ensure as ensure_averaged_perceptron_tagger_eng
 
 logger = get_logger("xianghua.engine")
 
@@ -48,16 +49,36 @@ def backend_cwd(root: str) -> Iterator[None]:
         os.chdir(previous)
 
 
+def _engine_files_ready(cfg: dict[str, Any]) -> bool:
+    """True when the engine tree and both weight files exist on disk.
+
+    An empty/missing tree is the *first launch* state (the desktop shell is a thin
+    installer and downloads the engine afterwards), not a broken configuration —
+    the two need different reporting, see :meth:`SynthesisBackend.start_warmup`.
+    """
+    root = str(cfg.get("gpt_sovits_root") or "")
+    if not root or not os.path.isdir(os.path.join(root, "GPT_SoVITS")):
+        return False
+    return all(
+        os.path.isfile(str(cfg.get(key) or ""))
+        for key in ("gpt_model", "sovits_model")
+    )
+
+
 class SynthesisBackend:
     """Owns the process-local pure GPT-SoVITS pipeline and loaded model pair."""
 
-    def __init__(self) -> None:
+    def __init__(self, prewarm_extra: Any = None) -> None:
         self._lock = threading.RLock()
         self._root: str | None = None
         self._pipeline: Any = None
         self._loaded: tuple[str | None, str | None] = (None, None)
         self._inference_calls = threading.local()
         self._warmup = {"status": "idle", "message": "模型尚未预热。", "error": ""}
+        #: 引擎预热成功后的附加预热（由 core 注入：读回判定 SenseVoice）。
+        #: 全链预热（方案二，2026-12-01）：把判定模型的加载成本从用户第一次
+        #: 点「生成」挪到启动预热阶段，首句出声从 ~40s 降到 ~5s。
+        self._prewarm_extra = prewarm_extra
 
     def warmup_status(self) -> dict[str, str]:
         with self._lock:
@@ -100,18 +121,57 @@ class SynthesisBackend:
                         "error": str(exc),
                     }
             except Exception as exc:
+                # 首启时壳还在下载引擎（安装包是瘦壳）：此时报 failed 会让界面把
+                # 「引擎未就绪」永久钉住——failed 是终态，前端停表、只能手动重试，
+                # 用户看到的就是"刚装好就坏了"。文件根本没落盘时按 idle 报，保持
+                # 中性并在第一次合成时按需加载；文件都在却加载失败才算真失败。
+                missing_engine = not _engine_files_ready(cfg)
                 with self._lock:
                     self._warmup = {
-                        "status": "failed",
-                        "message": "模型预热失败，请检查设置后重试。",
+                        "status": "idle" if missing_engine else "failed",
+                        "message": (
+                            "引擎文件尚未就绪（可能还在下载），首次生成时会自动加载。"
+                            if missing_engine
+                            else "模型预热失败，请检查设置后重试。"
+                        ),
                         "error": f"{type(exc).__name__}: {exc}",
                     }
             else:
+                if self._prewarm_extra is not None:
+                    try:
+                        self._prewarm_extra()
+                    except Exception as exc:
+                        logger.warning("附加预热（读回判定）失败：%s", exc)
                 with self._lock:
                     self._warmup = {"status": "ready", "message": "模型已就绪。", "error": ""}
 
         threading.Thread(target=run, daemon=True, name="synthesis-warmup").start()
         return self.warmup_status()
+
+    def unload(self) -> dict[str, Any]:
+        """释放进程内的引擎常驻（内存治理：训练前/手动卸载，约省 3-4GB）。
+
+        只在无合成进行时调用（GPU 租约外或由治理方持锁确认）。卸载后 warmup
+        回到 idle，下次合成/预热会按配置重建（sys.path 与模块缓存保留，重建
+        成本 = 模型加载，不动引擎文件）。返回卸载前的 warmup 状态供记录。
+        """
+        with self._lock:
+            before = dict(self._warmup)
+            self._pipeline = None
+            self._loaded = (None, None)
+            self._root = None
+            self._warmup = {"status": "idle", "message": "模型已卸载（内存治理）。", "error": ""}
+        try:
+            import gc
+
+            import torch
+
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+        return before
 
     def ensure(self, cfg: dict[str, Any]) -> None:
         """Load or swap the model pair while holding the GPU lease.
@@ -142,6 +202,10 @@ class SynthesisBackend:
                 if project_tools_path is not None and engine_tools_path not in project_tools_path:
                     project_tools_path.append(engine_tools_path)
                 with backend_cwd(root):
+                    # GPT-SoVITS 的英文 G2P 依赖 nltk.pos_tag（NLTK≥3.9 需
+                    # averaged_perceptron_tagger_eng 数据包），引擎仓不带，
+                    # 首句混语合成必 LookupError——在 import 引擎前补齐。
+                    ensure_averaged_perceptron_tagger_eng()
                     module = importlib.import_module("GPT_SoVITS.TTS_infer_pack.TTS")
                     device = "cpu"
                     try:

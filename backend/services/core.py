@@ -90,6 +90,7 @@ from backend.infra.paths import (
     REPO_ROOT,  # noqa: F401 - facade re-export (app.py, doctor.py, system.py)
     TRAINING_AUDIO_SUFFIXES,  # noqa: F401 - facade re-export
 )
+from backend.infra.proc import subprocess_flags
 from backend.pipeline import synthesis as _pipeline
 from backend.pipeline.synthesis import (  # noqa: F401 - facade re-exports
     _READBACK_RETRY_SECONDS,
@@ -129,7 +130,9 @@ from backend.services.history_store import (  # noqa: F401 - facade re-exports
     _write_history,
     append_history,
     clear_history,
+    load_downloads_strict,
     load_history,
+    load_history_strict,
     load_history_with_downloads,
     register_download,
     resolve_download,
@@ -166,6 +169,18 @@ _CONFIG_LOCK = threading.RLock()
 #: selection for the whole process lifetime" silently degraded output quality.
 
 READBACK_JUDGE = _ReadbackJudge()
+
+
+def _prewarm_readback() -> None:
+    """全链预热（2026-12-01 方案二）：预热线程把读回判定也加载好。
+
+    在 GPU 租约内加载（SenseVoice 上卡），与引擎预热串行；租约忙/加载失败
+    都不影响引擎预热状态——判定不可用时 take 选择照旧优雅降级。
+    """
+    from backend.infra.gpu import GPU_ARBITER
+
+    with GPU_ARBITER.lease("model_load", label="预热读回判定模型"):
+        READBACK_JUDGE.prewarm()
 
 
 def save_reference_audio(filename: str, stream: Any) -> Path:
@@ -252,6 +267,7 @@ def apply_pronunciation_patch(root: str | Path, filename: str, stream: Any) -> s
             cwd=engine_root,
             capture_output=True,
             text=True,
+            **subprocess_flags(),
         )
         if checked.returncode:
             detail = checked.stderr.strip() or checked.stdout.strip()
@@ -264,6 +280,7 @@ def apply_pronunciation_patch(root: str | Path, filename: str, stream: Any) -> s
             cwd=engine_root,
             capture_output=True,
             text=True,
+            **subprocess_flags(),
         )
         if applied.returncode:
             detail = applied.stderr.strip() or applied.stdout.strip()
@@ -274,7 +291,7 @@ def apply_pronunciation_patch(root: str | Path, filename: str, stream: Any) -> s
             temporary.unlink(missing_ok=True)
 
 
-SYNTHESIS_BACKEND = SynthesisBackend()
+SYNTHESIS_BACKEND = SynthesisBackend(prewarm_extra=_prewarm_readback)
 
 
 def save_audio(audio: Any, sample_rate: int, output_dir: Path, base: str) -> Path:
@@ -298,6 +315,7 @@ def save_audio(audio: Any, sample_rate: int, output_dir: Path, base: str) -> Pat
             capture_output=True,
             check=True,
             timeout=FFMPEG_TIMEOUT_SECONDS,
+            **subprocess_flags(),
         )
         wav.unlink(missing_ok=True)
         return mp3

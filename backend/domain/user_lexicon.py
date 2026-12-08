@@ -24,20 +24,19 @@ a re-export shim for tools, scripts and tests.
 
 from __future__ import annotations
 
-import json
-import os
-import threading
 from datetime import datetime
 from pathlib import Path
 
+from backend.infra import jsonstore
+from backend.infra.logging import get_logger
 from backend.infra.paths import CONFIG_DIR
+
+logger = get_logger("xianghua.lexicon")
 
 LEXICON_SCHEMA_VERSION = 1
 MAX_TERM_CHARS = 32
 MAX_REPLACEMENT_CHARS = 128
 MAX_ENTRIES = 500
-
-_LOCK = threading.RLock()
 
 
 class LexiconError(ValueError):
@@ -52,24 +51,74 @@ def _now() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def load_lexicon(path: Path | None = None) -> dict:
-    """Read the raw lexicon document; unreadable files degrade to empty."""
-    source = path or lexicon_path()
+def _empty_document() -> dict:
+    return {"version": LEXICON_SCHEMA_VERSION, "entries": {}}
+
+
+def _store(path: Path | None = None) -> jsonstore.JsonStore:
+    """Store bound to ``path`` (built per call so tests can repoint it).
+
+    Going through :mod:`backend.infra.jsonstore` gives this file the same
+    guarantees as ``config.json``: one lock per path, atomic replace with a
+    Windows lock-retry, and — crucially — a corrupt file is *quarantined* as
+    ``lexicon.json.corrupt-<ts>`` instead of being silently overwritten by the
+    next single-entry save.
+    """
+    return jsonstore.JsonStore(
+        path or lexicon_path(),
+        default=_empty_document,
+        expose_version=False,
+        validate=lambda payload: isinstance(payload, dict),
+    )
+
+
+def _read_document(path: Path | None = None) -> dict:
+    """Best-effort read for the hot synthesis path.
+
+    A damaged/unreadable lexicon must not fail synthesis (reads degrade to "no
+    overrides", logged loudly); the *writes* below never take that shortcut, so
+    a degraded read can never be persisted back as an empty dictionary.
+    """
     try:
-        data = json.loads(source.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {"version": LEXICON_SCHEMA_VERSION, "entries": {}}
+        data = _store(path).read()
+    except (jsonstore.StoreCorruptError, jsonstore.StoreUnavailableError) as exc:
+        logger.error("%s 读取失败，本次按空词典处理（不会覆盖磁盘内容）：%s", "lexicon.json", exc)
+        return _empty_document()
     if not isinstance(data, dict) or not isinstance(data.get("entries"), dict):
-        return {"version": LEXICON_SCHEMA_VERSION, "entries": {}}
+        return _empty_document()
     return data
 
 
-def _save_lexicon(data: dict, path: Path | None = None) -> None:
-    target = path or lexicon_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(f"{target.name}.{os.getpid()}.tmp")
-    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    temporary.replace(target)
+def load_lexicon(path: Path | None = None) -> dict:
+    """Read the raw lexicon document; unreadable files degrade to empty."""
+    return _read_document(path)
+
+
+def _update(path: Path | None, mutator) -> tuple[dict, bool]:
+    """Read-modify-write under the store lock; returns (document, changed)."""
+    result = {"changed": False}
+
+    def wrapped(current):
+        if not isinstance(current, dict):
+            current = _empty_document()
+        current.setdefault("version", LEXICON_SCHEMA_VERSION)
+        if not isinstance(current.get("entries"), dict):
+            current["entries"] = {}
+        updated = mutator(current)
+        if updated is None:
+            return None
+        result["changed"] = True
+        return updated
+
+    try:
+        document = _store(path).update(wrapped)
+    except (jsonstore.StoreCorruptError, jsonstore.StoreUnavailableError) as exc:
+        # Never silently continue from an empty dictionary: the user would lose
+        # every other entry on the next save.
+        raise LexiconError(
+            "词典文件暂时无法保存（被其它程序占用或无法读取），请稍后重试。"
+        ) from exc
+    return document, bool(result["changed"])
 
 
 def active_overrides(path: Path | None = None) -> dict[str, str]:
@@ -123,29 +172,32 @@ def upsert_entry(
 ) -> dict:
     """Add or update one entry; returns the stored row."""
     cleaned_term, cleaned_replacement = validate_entry(term, replacement)
-    with _LOCK:
-        data = load_lexicon(path)
-        data.setdefault("version", LEXICON_SCHEMA_VERSION)
-        entries = data.setdefault("entries", {})
+    now = _now()
+    row = {
+        "replacement": cleaned_replacement,
+        "note": str(note or "").strip()[:200],
+        "enabled": bool(enabled),
+        "updated_at": now,
+    }
+
+    def mutate(document: dict):
+        entries = document["entries"]
         if cleaned_term not in entries and len(entries) >= MAX_ENTRIES:
             raise LexiconError(f"词典最多 {MAX_ENTRIES} 条，请先删除不用的词条。")
-        row = {
-            "replacement": cleaned_replacement,
-            "note": str(note or "").strip()[:200],
-            "enabled": bool(enabled),
-            "updated_at": _now(),
-        }
         entries[cleaned_term] = row
-        _save_lexicon(data, path)
+        return document
+
+    _update(path, mutate)
     return {"term": cleaned_term, **row}
 
 
 def delete_entry(term: str, path: Path | None = None) -> bool:
-    with _LOCK:
-        data = load_lexicon(path)
-        entries = data.get("entries") or {}
+    def mutate(document: dict):
+        entries = document["entries"]
         if term not in entries:
-            return False
+            return None
         del entries[term]
-        _save_lexicon(data, path)
-        return True
+        return document
+
+    _, changed = _update(path, mutate)
+    return changed

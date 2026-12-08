@@ -155,6 +155,30 @@ def create_voice_card(request: VoiceCardCreate) -> dict[str, Any]:
         "card": voice_assets.card_public_dict(card),
     }
 
+@router.post("/voice-cards/current/reset")
+def reset_current_voice_card() -> dict[str, Any]:
+    """停止使用当前声线卡（把绑定从配置里解掉，卡片本身与参考音都保留）。
+
+    声音库的「用于合成」是单向的：以前没有解绑入口，用户切到卡 A 之后无法回到
+    "不使用任何卡"的状态，只能去设置页手改配置。
+    """
+    from backend.services import config_store
+
+    config = config_store.load_config()
+    cleared = [key for key in ("voice_card_id", "voice_card_version", "style_id") if key in config]
+    for key in ("voice_card_id", "voice_card_version", "style_id"):
+        config.pop(key, None)
+    try:
+        saved = config_store.save_config(config)
+    except config_store.ConfigUnavailableError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if cleared:
+        message = f"已解绑当前声线卡（已清除 {len(cleared)} 项绑定），卡片与参考音都还在。"
+    else:
+        message = "当前没有绑定声线卡，无需解绑。"
+    return {"message": message, "config": saved}
+
+
 @router.get("/voice-cards/{voice_id}")
 def get_voice_card(voice_id: str) -> dict[str, Any]:
     try:

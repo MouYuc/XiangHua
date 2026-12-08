@@ -14,6 +14,17 @@ const { setPage } = usePage()
 const training = useTraining()
 const toast = useToast()
 
+/**
+ * 第 4 步的标题必须跟着训练状态走：失败时还写「训练进行中」是自相矛盾
+ * （红色「失败」徽标 + 失败说明并排出现，用户会以为是两个状态）。
+ */
+const trainHeading = computed(() => {
+  const status = training.step('train').status
+  if (status === 'fail') return '训练失败'
+  if (status === 'done') return '训练完成'
+  return '训练进行中'
+})
+
 type MediaJob = { status: string; stage: string; progress: number; message: string; error: string }
 type MediaSpeaker = {
   speaker_id: string
@@ -391,7 +402,7 @@ onUnmounted(() => {
     <!-- 第 4 步：训练中 -->
     <template v-else-if="step === 4">
       <div class="panel">
-        <h3>训练进行中 <span class="tag" :class="training.step('train').status === 'fail' ? 'err' : 'mut'">{{ training.statusText(training.step('train').status) }}</span></h3>
+        <h3>{{ trainHeading }} <span class="tag" :class="training.step('train').status === 'fail' ? 'err' : 'mut'">{{ training.statusText(training.step('train').status) }}</span></h3>
         <div v-if="training.step('train').status === 'fail'" class="fail-note">
           <b>训练失败。</b> 常见原因在下方日志末尾（Traceback 的最后几行）。修正后可点「重新开始训练」重试。
         </div>

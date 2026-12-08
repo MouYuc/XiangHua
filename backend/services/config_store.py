@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,56 @@ from backend.infra.paths import (
 # Same logger namespace as the facade these functions were extracted from, so
 # structured-log output is byte-identical with pre-refactor runs.
 logger = get_logger("xianghua.core")
+
+
+class ConfigUnavailableError(RuntimeError):
+    """The configuration file exists but cannot be read right now.
+
+    Raised by :func:`save_config` while the module is in the degraded state, so
+    a caller never rewrites ``config.json`` from values it could not load —
+    that is exactly the path that used to erase a user's settings after a
+    transient Windows share violation on the file.
+    """
+
+    def __init__(self, detail: str) -> None:
+        self.detail = detail
+        super().__init__("配置文件暂时读不到，已拒绝保存以免覆盖用户配置。")
+
+
+#: Degraded-state bookkeeping. ``detail`` is non-empty while the last read of
+#: ``config.json`` failed with an OS-level error; ``snapshot`` is the last
+#: payload we successfully read/wrote, so a degraded read still returns the
+#: user's effective settings instead of "everything is default".
+_STATE_LOCK = threading.RLock()
+_STATE: dict[str, Any] = {"detail": "", "snapshot": None}
+
+
+def config_read_state() -> dict[str, Any]:
+    """Whether ``config.json`` is currently unreadable, and why.
+
+    Read-only probe for diagnostics (``/api/environment`` and the UI can show
+    "配置文件暂时不可读" instead of pretending the defaults are the truth).
+    """
+    with _STATE_LOCK:
+        return {"degraded": bool(_STATE["detail"]), "detail": str(_STATE["detail"])}
+
+
+def _mark_degraded(detail: str) -> None:
+    with _STATE_LOCK:
+        _STATE["detail"] = str(detail or "配置文件暂时不可读")
+
+
+def _mark_healthy(payload: dict[str, Any] | None = None) -> None:
+    with _STATE_LOCK:
+        _STATE["detail"] = ""
+        if payload is not None:
+            _STATE["snapshot"] = dict(payload)
+
+
+def _degraded_snapshot() -> dict[str, Any] | None:
+    with _STATE_LOCK:
+        snapshot = _STATE["snapshot"]
+    return dict(snapshot) if isinstance(snapshot, dict) else None
 
 
 def default_config() -> dict[str, Any]:
@@ -128,15 +179,35 @@ def load_config() -> dict[str, Any]:
     A corrupt file is *preserved* by the store (``config.json.corrupt-<ts>``)
     and reported on stderr instead of being silently replaced, so a user whose
     settings vanish can still recover them.
+
+    A file that merely cannot be *read* right now (locked by another process,
+    ACL-denied) puts this module into the degraded state: the last successfully
+    read payload is returned when we have one, and :func:`save_config` refuses
+    to write until a read succeeds again.
     """
     cfg = default_config()
     try:
         stored = _config_store().read()
-        if isinstance(stored, dict):
-            # ``schema_version`` is bookkeeping, not user configuration.
-            cfg.update({key: value for key, value in stored.items() if key != "schema_version"})
+    except jsonstore.StoreUnavailableError as exc:
+        _mark_degraded(str(exc.detail))
+        logger.error(
+            "配置文件暂时读不到，进入降级态（读取回退到上次成功值，写入将被拒绝）：%s", exc
+        )
+        snapshot = _degraded_snapshot()
+        if snapshot is not None:
+            cfg.update({key: value for key, value in snapshot.items() if key != "schema_version"})
+        return _finalize_config(cfg)
     except jsonstore.StoreCorruptError as exc:
         logger.error("%s 读取失败，已按默认配置启动：%s", exc.path.name, exc)
+        return _finalize_config(cfg)
+    if isinstance(stored, dict):
+        # ``schema_version`` is bookkeeping, not user configuration.
+        cfg.update({key: value for key, value in stored.items() if key != "schema_version"})
+    _mark_healthy(cfg)
+    return _finalize_config(cfg)
+
+
+def _finalize_config(cfg: dict[str, Any]) -> dict[str, Any]:
     for field in ("text_lang", "prompt_lang"):
         if cfg.get(field) not in SUPPORTED_SYNTHESIS_LANGUAGES:
             cfg[field] = "zh"
@@ -153,10 +224,17 @@ def load_config() -> dict[str, Any]:
 def save_config(cfg: dict[str, Any]) -> dict[str, Any]:
     """Merge ``cfg`` over the defaults and persist atomically.
 
-    Update-in-place under the store's lock: a concurrent ``PUT /config`` from a
-    second tab can no longer interleave a read and a write and lose one of them.
+    Refuses to write while the file is in the degraded state (see
+    :func:`load_config`): the payload the caller merged was built from a
+    fallback, so writing it would replace a file we simply could not read.
     """
+    with _STATE_LOCK:
+        degraded_detail = str(_STATE["detail"])
+    if degraded_detail:
+        logger.error("拒绝保存配置文件：当前处于降级态（%s）。", degraded_detail)
+        raise ConfigUnavailableError(degraded_detail)
     merged = default_config()
     merged.update(cfg)
     _config_store().write(merged)
+    _mark_healthy(merged)
     return merged

@@ -16,6 +16,8 @@ tested or reviewed in isolation.
 
 from __future__ import annotations
 
+import hmac
+import importlib
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -76,14 +78,80 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
             logger.info("启动清理：删除 %s 个过期任务快照。", purged)
     except Exception as exc:  # pragma: no cover - disk-dependent
         logger.warning("任务快照清理失败：%s", exc)
+    _recover_interrupted_work()
     core.SYNTHESIS_BACKEND.start_warmup(core.load_config())
     logger.info("像话 API 已启动。")
     yield
     logger.info("像话 API 已停止。")
 
 
+#: Services that persist "task is running" markers and therefore need a
+#: start-up recovery pass: a process killed mid-run leaves those markers behind
+#: and the UI would otherwise show a job as running forever.
+_RECOVERY_HOOKS = (
+    ("backend.services.training", "recover_interrupted_steps"),
+    ("backend.services.media_sessions", "recover_interrupted"),
+)
+
+
+def _recover_interrupted_work() -> None:
+    """Run every known interruption-recovery hook; a missing/broken one is not fatal.
+
+    The hooks are imported lazily and looked up with ``getattr`` on purpose: the
+    services that own the persisted state implement them, and this composition
+    root must keep starting even if one of them has not landed yet or crashes
+    on a damaged state file.
+    """
+    for module_name, func_name in _RECOVERY_HOOKS:
+        try:
+            module = importlib.import_module(module_name)
+            recover = getattr(module, func_name, None)
+            if not callable(recover):
+                continue
+            summary = recover()
+            logger.info(
+                "启动恢复 %s.%s 完成：%s", module_name.rsplit(".", 1)[-1], func_name, summary
+            )
+        except Exception as exc:  # pragma: no cover - damaged state must not block boot
+            logger.warning(
+                "启动恢复 %s.%s 失败（不影响启动）：%s",
+                module_name.rsplit(".", 1)[-1],
+                func_name,
+                exc,
+            )
+
+
 def _install_exception_handlers(app: FastAPI) -> None:
     """One error shape for the whole API: ``{"detail": <中文>, "code": <STABLE>}``."""
+    # Imported lazily so the composition root does not drag the retention /
+    # config modules in at import time (they are also imported by routers).
+    from backend.services import config_store, retention
+
+    @app.exception_handler(config_store.ConfigUnavailableError)
+    async def config_unavailable(_request: Any, exc: Exception) -> JSONResponse:
+        """503 + refusal to save: never overwrite a config file we could not read.
+
+        503 (not 409) because the caller may simply retry — the file is locked by
+        another program for a moment, not permanently gone.
+        """
+        logger.warning("拒绝保存配置：%s", exc)
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": str(exc)
+                or "配置文件暂时读不到，已拒绝保存以免覆盖用户配置。",
+                "code": "CONFIG_UNAVAILABLE",
+            },
+        )
+
+    @app.exception_handler(retention.RetentionUnavailableError)
+    async def retention_unavailable(_request: Any, exc: Exception) -> JSONResponse:
+        """409: the prune would delete based on a reference list we could not read."""
+        logger.warning("中止清理：%s", exc)
+        return JSONResponse(
+            status_code=409,
+            content={"detail": str(exc) or "引用清单读不到，已中止清理。", "code": "RETENTION_REFERENCE_UNAVAILABLE"},
+        )
 
     @app.exception_handler(media_ingest.MediaIngestError)
     async def media_ingest_error(_request: Any, exc: media_ingest.MediaIngestError) -> JSONResponse:
@@ -119,6 +187,11 @@ def _install_exception_handlers(app: FastAPI) -> None:
         )
 
 
+def _api_token() -> str:
+    """The per-launch API token, or "" when the API is unauthenticated (dev/browser)."""
+    return (os.environ.get("XIANGHUA_API_TOKEN") or "").strip()
+
+
 def _mount_frontend(app: FastAPI) -> None:
     """Serve the built SPA, if a build exists.
 
@@ -132,6 +205,24 @@ def _mount_frontend(app: FastAPI) -> None:
     assets = frontend_dist / "assets"
     if assets.is_dir():
         app.mount("/assets", StaticFiles(directory=assets), name="frontend-assets")
+
+    @app.get("/", include_in_schema=False)
+    def frontend_root(t: str = "") -> FileResponse:
+        """Entry page; ``?t=<token>`` plants the auth cookie for the desktop shell.
+
+        The shell opens ``http://127.0.0.1:<port>/?t=<token>`` and every later
+        same-origin request carries the cookie, so destructive ``/api`` calls do
+        not need a custom header. A wrong/absent token must not 403 here: the
+        page is exactly where the user lands, and the API guard gives the real
+        error message if the cookie is missing.
+        """
+        response = FileResponse(frontend_dist / "index.html")
+        expected = _api_token()
+        if expected and t and hmac.compare_digest(str(t), expected):
+            # HttpOnly: page scripts cannot read the token back out (XSS blast
+            # radius stays "call the local API", not "steal the launch token").
+            response.set_cookie("t", expected, httponly=True, samesite="strict", path="/")
+        return response
 
     @app.get("/{frontend_path:path}", include_in_schema=False)
     def frontend(frontend_path: str) -> FileResponse:

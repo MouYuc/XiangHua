@@ -70,6 +70,25 @@ class StoreCorruptError(RuntimeError):
         super().__init__(message)
 
 
+class StoreUnavailableError(RuntimeError):
+    """The file exists but cannot be read *right now* — locked, ACL-denied, IO error.
+
+    Deliberately distinct from :class:`StoreCorruptError`: the bytes on disk are
+    fine, we just could not open them (Windows ``WinError 32`` while a virus
+    scanner or a sync client holds the handle, ``WinError 5`` under a strict
+    ACL). Treating that as "no data yet" is how a transient lock turned into
+    permanent data loss: the caller would fall back to defaults and the next
+    write would persist those defaults over the user's real file. Callers must
+    therefore *not* fall back to a default payload here, and writers must
+    refuse to overwrite.
+    """
+
+    def __init__(self, path: Path, detail: str) -> None:
+        self.path = path
+        self.detail = detail
+        super().__init__(f"存储暂时不可读：{path.name}（{detail}）")
+
+
 Migration = Callable[[Any], Any]
 
 
@@ -144,8 +163,12 @@ class JsonStore:
         except FileNotFoundError:
             return self.default_payload()
         except OSError as exc:
-            logger.warning("读取 %s 失败：%s", self.path.name, exc)
-            return self.default_payload()
+            # Exists but unreadable *right now*: never degrade to a default and
+            # never let a writer replace a file we could not read.
+            logger.error(
+                "读取 %s 失败（暂时不可用，未按空数据处理）：%s", self.path.name, exc
+            )
+            raise StoreUnavailableError(self.path, str(exc)) from exc
 
         if not raw.strip():
             # Empty file = interrupted write. Treat as absent, do not "recover".

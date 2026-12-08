@@ -1,4 +1,10 @@
-import type { VoiceCard, VoiceCardCreateInput, VoiceCardPatchInput, VoiceOptions } from './types'
+import type {
+  VoiceCard,
+  VoiceCardCreateInput,
+  VoiceCardPatchInput,
+  VoiceCardResetResult,
+  VoiceOptions,
+} from './types'
 import { api } from './client'
 
 export const fetchVoiceOptions = () => api.get<VoiceOptions>('/api/voice/options')
@@ -25,3 +31,13 @@ export const deleteVoiceCard = (voiceId: string) =>
   api.delete<{ message: string; voice_id: string }>(
     `/api/voice-cards/${encodeURIComponent(voiceId)}`,
   )
+
+/**
+ * 解绑当前声线卡，回到内置「当前音色」。
+ *
+ * 后端（backend-jobs）新增：`POST /api/voice-cards/current/reset` →
+ * `{message, config}`。旧后端没有这条路由（404），调用方必须把 404 当作
+ * 「版本不匹配」明确告诉用户，不能静默——否则界面看起来切换成功、实际没变。
+ */
+export const resetCurrentVoiceCard = () =>
+  api.post<VoiceCardResetResult>('/api/voice-cards/current/reset')

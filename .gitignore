@@ -5,6 +5,7 @@ TEMP/
 *.wav
 *.mp3
 output/
+nltk_data/
 logs_*/
 .superpowers/
 .guangpu_webui/
@@ -38,6 +39,47 @@ third_party/knn-vc/
 
 # Coverage artifacts (pytest-cov)
 .coverage
+
+# 桌面封装（见 docs/DESKTOP_PACKAGING_EVALUATION.md）：只提交壳源码与打包脚本，
+# 构建产物、第三方 payload、安装模拟目录与运行日志一律不入库。
+# 入库：desktop/shell/{shell,bootstrap_*,build_wheelhouse}.py + tests/、
+#       desktop/packaging/{build,build_installer,sign}.ps1|installer.iss|launcher.cs|assets/、
+#       desktop/preview/、desktop/legacy/
+desktop/packaging/build/
+desktop/packaging/stage_dl/
+desktop/packaging/engine_payload_tmp/
+desktop/packaging/ms_engine_repo/
+desktop/r4sim/
+desktop/shell/wheelhouse/
+desktop/shell/shots/
+desktop/shell/*.log
+desktop/shell/*.jsonl
+desktop/shell/dep_scan_result.txt
+desktop/xianghua.conf
+*.pfx
+*.pem
+desktop/preview/backend.log
+desktop/preview/shell.log
+# 一次性现场驱动脚本：本机绝对路径的 UX/e2e 冒烟工具，不是产品代码
+desktop/shell/r4_*
+desktop/shell/ux_drive*.py
+desktop/shell/spike_*.py
+desktop/shell/e2e_*.py
+desktop/shell/probe_*.py
+desktop/shell/observe_poll.py
+desktop/shell/verify_*.py
+desktop/shell/shot_new_wizard.py
+desktop/shell/engine_dep_scan.py
+desktop/packaging/upload_engine_modelscope.ps1
+
+# 退役旧壳（仅供本机回退参考，不再随仓库分发）
+desktop/legacy/
+
+# 设计探索稿（静态 HTML/PNG 稿，不是产品代码或文档；本地保留、不入库）
+design/
+
+# 引擎/模型下载目录（运行时产生，体积大）
+downloads/
 .coverage.*
 coverage.xml
 htmlcov/

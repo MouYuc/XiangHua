@@ -33,11 +33,38 @@ router = APIRouter()
 def synthesis_readiness() -> dict[str, Any]:
     status: dict[str, Any] = dict(core.SYNTHESIS_BACKEND.warmup_status())
     status["restart_required"] = core.SYNTHESIS_BACKEND.restart_required(core.load_config())
+    judge = core.READBACK_JUDGE.status()
+    status["judge"] = judge
+    if status.get("status") == "ready" and judge["attempted"] and not judge["available"]:
+        # 全链预热后判定仍不可用（如 SenseVoice 未下载）：让用户知道 take 选择
+        # 停用及原因，而不是界面永远显示"已就绪"却在悄悄降级。
+        status["message"] = f"{status.get('message', '')} 读回判定不可用：{judge['reason']}".strip()
     return status
 
 @router.post("/synthesis/readiness/retry")
 def retry_synthesis_warmup() -> dict[str, str]:
     return core.SYNTHESIS_BACKEND.start_warmup(core.load_config())
+
+
+@router.get("/memory")
+def memory_snapshot() -> dict[str, Any]:
+    """内存治理③：推理常驻构成逐项可见（只读，绝不触发加载）。"""
+    from backend.services import memory_governor
+
+    return memory_governor.snapshot()
+
+
+@router.post("/memory/unload")
+def memory_unload(targets: list[str] | None = None) -> dict[str, Any]:
+    """内存治理③：手动卸载常驻。targets 空缺 = 全部推理常驻（engine/readback/whisper）。"""
+    from backend.services import memory_governor
+
+    allowed = {"engine", "readback", "whisper"}
+    if targets is not None:
+        bad = set(targets) - allowed
+        if bad:
+            raise HTTPException(status_code=400, detail=f"未知卸载目标：{', '.join(sorted(bad))}")
+    return memory_governor.unload(targets)
 
 @router.get("/config")
 def get_config() -> dict[str, Any]:

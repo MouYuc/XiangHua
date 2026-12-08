@@ -26,10 +26,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from backend.infra import jsonstore
 from backend.infra.logging import get_logger
 from backend.services import core
 
 logger = get_logger("xianghua.retention")
+
+
+class RetentionUnavailableError(RuntimeError):
+    """The reference lists could not be read, so nothing may be deleted.
+
+    Deleting "directories no reference points at" is only safe when the
+    reference lists were actually readable; a locked or corrupt
+    ``history.json``/``downloads.json`` looks exactly like "nothing is
+    referenced" and would turn a maintenance click into data loss.
+    """
+
 
 #: Output directories older than this are eligible for pruning.
 DEFAULT_MAX_AGE_DAYS = 30
@@ -65,6 +77,10 @@ class PrunePlan:
     entries: list[PruneEntry] = field(default_factory=list)
     kept_bytes: int = 0
     kept_count: int = 0
+    #: Non-empty when the history/download registry could not be read. The plan
+    #: is then a *lower bound* of what is referenced, and ``prune(apply=True)``
+    #: refuses to act on it.
+    reference_error: str = ""
 
     @property
     def reclaimable_bytes(self) -> int:
@@ -76,6 +92,7 @@ class PrunePlan:
             "reclaimable_bytes": self.reclaimable_bytes,
             "kept_bytes": self.kept_bytes,
             "kept_count": self.kept_count,
+            "reference_error": self.reference_error,
         }
 
 
@@ -91,15 +108,26 @@ def _directory_bytes(path: Path) -> int:
 
 
 def _referenced_output_dirs() -> set[str]:
-    """Output directories still reachable from history or the download registry."""
+    """Output directories still reachable from history or the download registry.
+
+    Uses the **strict** readers on purpose: a lock/ACL failure on either file
+    must abort the caller instead of silently reporting "nothing referenced"
+    (this function is only used to decide what may be deleted). The permissive
+    ``core.load_history()`` is patched by tests and used by read-only endpoints;
+    these two are the retention-facing contract.
+    """
     referenced: set[str] = set()
-    for entry in core.load_history():
+    for entry in core.load_history_strict():
+        if not isinstance(entry, dict):
+            continue
         for key in ("file", "dir", "output_dir"):
             value = str(entry.get(key) or "")
             if value:
                 referenced.add(str(Path(value).expanduser().parent))
                 referenced.add(str(Path(value).expanduser()))
-    for entry in core._load_downloads().values():
+    for entry in core.load_downloads_strict().values():
+        if not isinstance(entry, dict):
+            continue
         value = str(entry.get("path") or "")
         if value:
             referenced.add(str(Path(value).parent))
@@ -114,10 +142,22 @@ def scan(
     """Describe what :func:`prune` would remove. Never deletes anything."""
     plan = PrunePlan()
     output_root = core.OUTPUT_DIR
+
+    # Read the reference lists *before* the "no output directory" shortcut: an
+    # unreadable history/download registry must abort ``apply`` even when there
+    # happens to be nothing to scan (the lists are the safety net, not an
+    # optional extra).
+    referenced: set[str] = set()
+    try:
+        referenced = _referenced_output_dirs()
+    except (jsonstore.StoreCorruptError, jsonstore.StoreUnavailableError, OSError) as exc:
+        # Keep reporting (a dry run is still useful), but remember that the
+        # candidate list is unreliable so ``prune(apply=True)`` refuses to delete.
+        logger.error("引用清单读取失败，本次不删除任何目录：%s", exc)
+        plan.reference_error = f"引用清单读取失败：{exc}"
     if not output_root.is_dir():
         return plan
 
-    referenced = _referenced_output_dirs()
     now = time.time()
     candidates: list[tuple[float, Path]] = []
 
@@ -180,6 +220,10 @@ def prune(
     explicit opt-in at the call site, and the API surfaces both modes.
     """
     plan = scan(max_age_days=max_age_days, max_output_dirs=max_output_dirs)
+    if apply and plan.reference_error:
+        raise RetentionUnavailableError(
+            "引用清单读不到（history.json / downloads.json 被占用或损坏），已中止清理。"
+        )
     removed = 0
     freed = 0
     errors: list[str] = []

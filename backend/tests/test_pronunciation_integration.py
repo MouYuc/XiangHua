@@ -317,16 +317,22 @@ class ReferencePairRouteTests(unittest.TestCase):
             "cer": 1.0,
         }
         core.SYNTHESIS_BACKEND._warmup["status"] = "ready"
-        with patch.object(deps, "apply_voice_selection") as select, patch.object(
-            reference_prompt_module, "reference_pair_check", return_value=mismatch
-        ):
-            select.return_value.config = {
-                "ref_audio": "known.wav",
-                "ref_text": "错误文本。",
-            }
-            select.return_value.text = "你好。"
-            client = TestClient(app_module.create_app())
-            response = client.post("/api/synthesis", json={"text": "你好。"})
+        # POST /synthesis now rejects a missing reference audio *before* enqueueing a
+        # job, so the route only reaches the pair check with a real ref_audio file.
+        with tempfile.TemporaryDirectory() as tmp:
+            ref_audio = Path(tmp) / "known.wav"
+            # Only existence matters here: the pair check itself is patched below.
+            ref_audio.write_bytes(b"RIFF")
+            with patch.object(deps, "apply_voice_selection") as select, patch.object(
+                reference_prompt_module, "reference_pair_check", return_value=mismatch
+            ):
+                select.return_value.config = {
+                    "ref_audio": str(ref_audio),
+                    "ref_text": "错误文本。",
+                }
+                select.return_value.text = "你好。"
+                client = TestClient(app_module.create_app())
+                response = client.post("/api/synthesis", json={"text": "你好。"})
         self.assertEqual(response.status_code, 400)
         self.assertIn("参考音频与参考文本不匹配", response.json()["detail"])
         self.assertIn("清单原文", response.json()["detail"])
