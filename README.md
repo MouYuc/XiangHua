@@ -29,7 +29,7 @@
 
 ### 方式一 · 安装包（推荐给只想用的人）
 
-到 **[Releases](https://github.com/MouYuc/XiangHua/releases/latest)** 下载最新的 `XiangHua-<版本>-setup.exe`（或按文末「构建桌面安装包」自行构建）。
+到 **[Releases](https://github.com/MouYuc/XiangHua/releases)** 下载最新的 `XiangHua-<版本>-setup.exe`（beta 版会标记为 *Pre-release*；或按文末「构建桌面安装包」自行构建）。
 
 | 步骤 | 做什么 | 会发生什么 |
 |---|---|---|
