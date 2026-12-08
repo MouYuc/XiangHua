@@ -1,7 +1,7 @@
 # 项目持久记忆
 
-更新时间：2026-11-21
-状态：架构分层与工程化基建完成（见 0j 与 `docs/REFACTOR_2026-11.md`）；清晰优先基线已用本人真实声音验证；2026-11-13 完成磁盘瘦身与结构收敛（0k）及大文件拆分与分层归位（0l）；2026-11-16 前端第三次推倒重建为「设计稿 D · 单屏极简 · 浅色纸面」（0m）；2026-11-17~21 环境抢救 + kNN-VC 恢复 + 工作坊训练链路修复并首次由用户在 UI 全程完成训练（0n）
+更新时间：2026-11-30
+状态：架构分层与工程化基建完成（见 0j 与 `docs/REFACTOR_2026-11.md`）；清晰优先基线已用本人真实声音验证；2026-11-13 完成磁盘瘦身与结构收敛（0k）及大文件拆分与分层归位（0l）；2026-11-16 前端第三次推倒重建为「设计稿 D · 单屏极简 · 浅色纸面」（0m）；2026-11-17~21 环境抢救 + kNN-VC 恢复 + 工作坊训练链路修复并首次由用户在 UI 全程完成训练（0n）；2026-11-23~30 桌面封装落地（数据根分离 0o、瘦壳与首启引导页 0p）
 
 这份文档是后续会话的项目级记忆入口。开始任务前先读 `AGENTS.md` 和本文件；如果知识图谱已被重建，再检查 `.code-review-graph/graph.db`。当前图谱已在清场时删除，后续按需重建。完整交接见 `docs/HANDOFF.md`。
 
@@ -231,6 +231,271 @@
 **最终数字**：后端 `pytest -q` **546 passed / 4 skipped（+44 subtests）**与 0k 基线逐位一致（skip=GPU 3 + g2p 数据 1）、`ruff` 全绿；前端 **58 passed**、`vue-tsc` 与 `vite build` 通过（178.2KB JS / 32.5KB CSS，与基线持平）。本轮净新增约 30 个文件（新模块 + 垫片），全仓无超过 800 行的 Python 文件（scripts/tts_regression.py 1114 行除外，属回归台架 CLI）。
 
 **新遗留（下一轮候选）**：`_CONFIG_LOCK/_DOWNLOADS_LOCK` 在 core 已无实际使用者（真锁在 jsonstore），仅为 hasattr 兼容断言保留；`timbre_worker.py` 462 行为最内聚粒度不再拆；8 个测 backend 之外代码的测试文件仍在 backend/tests（迁移需同步 pyproject/CI，未做）；`output/` 历史目录清理仍可用 `POST /api/maintenance/prune`。
+
+---
+
+## 0o. 2026-11-26 桌面壳首启「正在连接壳…」永久卡死修复
+
+- **根因**：`desktop/packaging/app_launcher_v2.py` 的 `PreviewApi` 把 pywebview 窗口存成公开属性
+  `self.window`。pywebview 6.2.1 建桥时递归枚举 js_api 的全部公开属性（`util.get_functions`），
+  钻进 `window.native`（WinForms/WebView2 .NET 控件树）：跨线程 COM 取值逐个抛异常、
+  `AccessibilityObject.Bounds.Empty…` 打爆递归上限，注入线程实测 3 分钟走不完、有时直接死于
+  RecursionError——`window.pywebview.api` 永不出现，向导页无限停在「正在连接壳…」。
+  现场证据：打包目录 `shell.log` 显示壳启动后 107 秒才有第一次 `status ok`，且 `bridge visible`/
+  `bridge_ok` 缺失；DEBUG 日志直接看到枚举 `window.native.browser.webview` 的报错流。
+  早期「html= 模式桥不注入」「GUI 线程被 import 饿死」的归因均不成立，真因只有这一个。
+- **修复**：`self.window → self._win`、`self.backend_proc → self._proc`（`_` 前缀被
+  get_functions 跳过，枚举面只剩 js_api 方法）；向导页 `boot()` 加看门狗，8 秒未建桥给出
+  可行动提示。修复后实测（无遗留后端的真首启场景）：**1 秒建桥、12 秒后端就绪 checks=11**。
+- **顺带清理**：杀掉 22:25 遗留的孤儿后端（pythonw PID 15288，占 7860）；打包目录
+  `launcher.py` 与源码同步（MD5 一致）。`desktop/preview/launcher.py` 无此缺陷（其
+  PreviewApi 没有 window 属性），未改动。desktop\ 不在 ruff 检查范围，存量 lint 告警未动。
+- **同日向导页两项 UX 修正（用户反馈截图）**：① 移除「下载并安装运行环境」常驻按钮——
+  体检发现缺失即自动补下载（每会话一次，失败才显示人工「重试下载安装」）；② 左上角标题
+  被体检行穿透叠加——`:root` 缺 `--surface/--surface2/--text2` 定义，titlebar
+  `background:var(--surface)` 落空透明，滚动内容透出；补齐变量即修。
+- **同日单文件安装包打通**：新增 `desktop/packaging/build_installer.ps1`（干净 stage：
+  裸 embeddable Python + 壳依赖，**不带 torch/模型**；conf 改相对路径 +
+  `home=%LOCALAPPDATA%\XiangHua`；`launcher.cs` 与 `launcher.py` 均支持 conf 相对路径解析）
+  + `installer.iss` 参数化（`/DStage`、`/DVersion`，兼容旧 `build\portable` 默认值）。
+  产物 `build\installer\XiangHua-1.0.0-setup.exe`（21.6MB，lzma2）。静默安装 + 实跑验证：
+  桥接 1 秒、数据根正确落 `%LOCALAPPDATA%\XiangHua`、自动补下载触发。**未签名**
+  （分发前 `sign.ps1 -Files <setup.exe>`）。注意：`build\portable` 的 runtime 已被首启
+  引导装进 torch（5.09GB），直接拿它打安装包会违背瘦身定案——安装包必须走
+  build_installer.ps1 的干净 stage。
+- **「进入像话即退出」修复（2026-11-27）**：`enter_app` 原顺序为先 `destroy()` 向导窗
+  再 `create_window()` 应用窗——零窗口瞬间 GUI 循环返回，后台线程 `create_window`
+  在非主线程碰 `signal.signal`（winforms.py:814）抛 ValueError，新窗建不起来、后端被
+  finally 收尾，整应用退出。最小复现证实：destroy_first 必挂，create_first 正常换窗。
+  修复为**先建新窗、后销毁旧窗**。同日清理：僵尸后端 pythonw（test_install 残留）、
+  用户经 Inno「记住上次目录」误装进 test_install 的实例与测试数据。
+- **安装版引擎路径错位修复（2026-11-27）**：扫描不到引擎时
+  `resolve_default_environment_root` 的兜底值原为 `project_root\GPT-SoVITS`——安装形态
+  会把缺省引擎根持久化到安装目录 `app\GPT-SoVITS`（并生成 custom_data 骨架），而壳的
+  引擎下载目标是数据根 `DATA_HOME\GPT-SoVITS`，下载完成后也对不上（doctor 一直 bad）。
+  兜底改为 `DATA_HOME\GPT-SoVITS`（仓库形态两者相同，行为不变）。
+- **向导页下载按钮补上（2026-11-27）**：`renderAssets` 此前从未调用 `api.dl_start`
+  （死接口），③ 区大件（引擎/ffmpeg/Whisper/SenseVoice）只能显示不能下载；未就绪且
+  空闲的行现在有「下载」按钮（mini 样式）。另注意：Inno 会记住上次安装目录——
+  静默测试装过的目录必须连 HKCU 卸载注册表项一起清，否则用户会被装进测试目录。
+
+---
+
+## 0p. 2026-11-29~30 桌面壳瘦身：瘦壳 + bootstrap 引导页 + 打包入口切换（含 11-30 提交前审计修复）
+
+**入口文档**：`docs/DESKTOP_SHELL_THIN_PLAN.md`（步骤 1–7 全部完成）、
+`docs/DESKTOP_SHELL_UX_FINDINGS.md`（冒烟与修复明细）、`docs/DESKTOP_PACKAGING_EVALUATION.md`。
+
+- **新壳结构**：`desktop/shell/{shell.py(214 行), bootstrap_app.py(447), bootstrap_assets.py, bootstrap_config.py}`
+  + `frontend/bootstrap.html` + `frontend/src/bootstrap/*`（独立 Vite 入口，主 chunk 零引用；
+  CI 增「入口隔离守卫」+ `desktop-shell` job）。壳只做三件事：单实例互斥、bootstrap 迷你后端、
+  无边框引导窗与换窗；引导交互全在 Vue 层（HMR 可迭代）。
+- **旧壳退役（11-30）**：`app_launcher_v2.py` 移 `desktop/legacy/`（保留一个版本周期，删除需确认）；
+  `build.ps1`（dev/portable）与 `build_installer.ps1` 的 conf `script=` 均改指 `app\shell.py`，
+  `launcher.cs` 的缺省脚本同步；迁移期等价性冒烟 `smoke_step2.py` 移除。
+- **首启引导两处真 bug 修复（11-30 审计）**：① 资产下载失败后「下载」按钮死点击——失败态
+  `stage` 也是 `done`，`dl_start` 按 `stage in (running, done)` 永久拒绝重跑；改为仅
+  「运行中/已成功」幂等，`.part` 续传不丢进度，测试钉死。② 引导页缺全局 reset（只引 tokens.css）
+  ——body 8px 白边 + html/body 无高度使 `.body-wrap{height:100%}` 失效、下半屏纯白；
+  新增 `frontend/src/bootstrap/entry.css` 最小基线，headless Edge 截图复测整幅纸面色。
+- **安装形态 e2e（1.0.5，详见 UX_FINDINGS）**：B3 壳/后端依赖隔离 `shell_libs`（pydantic_core
+  DLL 锁死根治）、B4 后端子进程死路重试 + 5 次上限 + deps.ok 闸门、B5/B6 requirements 补 27 个
+  引擎直依赖 + ffmpeg-python 与随包 wheelhouse、B7 全新子进程 deps 复检、B8 卸载零残留；
+  终版安装包 **87.1MB**（22.6MB 是 11-23 不含 wheelhouse 的瘦身集口径，两处文档已互相标注）。
+- **同轮后端修复（审计发现 O1/O2/O3，已入档 `UX_FINDINGS` §「新观察」）**：
+  ① 全失败合成任务不再在任务中心伪装成功（`job_registry_synthesis` 按 `completed/total`
+  改报 `failed` 并带失败句数；部分失败保持 done、标题标数）；
+  ② `default_config` 的模型/参考音回落校验存在性（用户权重缺失回落官方底模；参考音缺失置空，
+  前端走「未设置声音」引导态）；③ `docs/API_V1.md` 明确 `POST /reference-audio` 只建档不改配置。
+- **数据根分离（A1/A2）**：`backend/infra/paths.py` 新增 `DATA_HOME`（`XIANGHUA_HOME`，未设为
+  仓库根）；CONFIG_DIR/OUTPUT_DIR/训练状态/日志随数据根；引擎扫描与 `path_guard` 允许根
+  含数据根；`reference_prompt.default_asr_dir` 跟随配置引擎根（此前写死仓库布局）；
+  `timbre_refs` 输出改 `OUTPUT_DIR`；`scripts/run_whisper.py`、`experiments/five_language_verify.py`
+  的模型缓存目录同样跟随。
+- **同轮记录页体验**：`GET /api/history` 读出时附加只读 `exists`（不落盘），前端据此跳过
+  播放器，清理过的音频不再触发一次导航 30+ 条 `/api/files` 404。
+- **提交前审计轮追加修复（2026-11-30 晚，同批）**：
+  ① `config_store` 显式 `GPT_MODEL`/`SOVITS_MODEL` 不再被静默改成官方底模——显式 env 原值
+  保留并告警，只有「未设置 env 且默认路径缺失」才回落底模（与 `REF_AUDIO` 规则对齐）；
+  ② `history` 的 `exists` 改为每个请求只读一次 `downloads.json` 并按 id 记忆（85 条从
+  ~94ms 降到毫秒级），目录不再被误判为可播放；
+  ③ 壳进程 deps 探测从 `__import__` 改 `importlib.util.find_spec`（壳不再 import torch，
+  真实可导入性仍由 `deps_fresh_check` 子进程验证）；
+  ④ 滚动条全局隐藏改为仅 `html.desktop-shell`（App.vue 检测 pywebview 桥后打标），浏览器
+  保留原生滚动条；台词区/检查器加 `tabindex`/`role=region`/`aria-label` 与 `:focus-visible` 焦点环；
+  ⑤ CI 入口隔离守卫改 fail-closed（`src` 缺失直接报错）并扩到 `from/import`、`@/bootstrap`、
+  `url(...)` 等引用形态；
+  ⑥ `backend/tests/conftest.py` 在 backend 首次导入前把 `XIANGHUA_HOME` 指到临时目录
+  （并清空模型/参考音 env），整套测试不再写用户真实 `.guangpu_webui`；隐藏耦合的
+  `test_voice_cards_api` 改为显式造配置。
+- **验证**：后端 **580 passed / 4 skipped**、ruff 全绿；前端 **73 passed**、`vue-tsc` 与
+  `vite build` 通过（bootstrap 独立 chunk 9.10KB/3.72KB）；`pytest desktop/shell/tests`
+  **37 passed**；跑完全量后端测试后真实 `history.json` 大小/时间戳不变（隔离生效）。
+- **已知未修（下一轮候选）**：参考音缺失时 `POST /synthesis` 仍无前置 400 拦截（前端可点生成，
+  逐行失败）；引导页 `actionError` 一个变量同时承担依赖安装/资产下载/进入失败（状态串台）；
+  `desktop` 产物入库策略待定（wheelhouse 64MB / stage_dl / 内嵌引擎仓 / 日志 / 截图音频，
+  当前未加 ignore）；bootstrap HTTP 面无 Origin/token 校验（127.0.0.1 随机端口，CSRF 类低风险）；
+  引擎与资产下载无 checksum 校验（仅断点续传长度校验）；记录页「时长」列仍显示「—」。
+
+---
+
+## 0q. 2026-12-01 首装连环 bug → 深度审查 R1（28+2 项全修）
+
+**入口文档**：`docs/REVIEW_2026-12.md`（缺陷清单、契约、验证数字）。本轮用户拍板：**全部修（含 P2）**、
+授权 5 类语义变更、**只打一个安装包**。
+
+- **触发**：用户新装 1.0.8 撞到「引导页 Whisper 一直 0 GB、点下载没反应」+「首次进入凭空多出一条训练任务」。
+  先修三条：① 任务中心把训练 `pending` 当 `queued`（`job_registry_training` 先跳过 pending）；
+  ② 首启引擎未下完时预热写死 `failed` 导致界面永久红字（`engine/tts.py` 按 `_engine_files_ready` 记 `idle`）；
+  ③ hf-mirror 对 `Python-urllib` UA 返回 403（`bootstrap_assets` 统一浏览器 UA + 失败行行内提示）。
+- **深度审查**：4 个只读子 agent（引导/桌面壳、前端主界面、后端任务层、数据完整性）+ 主会话复核，
+  保留 **30 条**（P0×3、交互 P1×13、数据/并发 P1×7、P2×7）；全部由隔离 `XIANGHUA_HOME` 探针或代码链证实。
+  共同根因：**状态归一化把「未知/未开始」默认成「排队/成功」**（pending→queued、媒体 idle→queued、
+  uploading→unknown、done+0/N 仍是 done）。
+- **三个 P0**：生成中点「清空」→ busy 永久卡死；引擎建了目录就被判 `present`（半截下载显示已就绪、
+  下载入口消失、进入放行）；训练中关应用 → 重启后训练永久「进行中」且不可取消/不能重训。
+- **新增契约**：`training.recover_interrupted_steps()`、`media_sessions.recover_interrupted()`（lifespan 接线）；
+  `POST /voice-cards/current/reset`（解绑声线卡）；桌面版 per-launch token `XIANGHUA_API_TOKEN`
+  （壳注入 + `GET /?t=` 种 cookie；未设 env 时行为不变，已实机冒烟）；导出门槛改为「终态 + 至少一句成功」；
+  `POST /synthesis` 参考音缺失前置 400；`train_state`/`checkpoint`/`词典`/`API Key` 迁 `jsonstore`（原子写+损坏隔离）；
+  `config.json` 瞬时读不到 → 503 拒绝保存（不再拿默认值覆盖）。
+- **集成期自查**：token 模式接管 7860 时按「进程名含 python」结束监听者会误杀用户的 SD-WebUI →
+  加 `_is_own_backend` 守卫（cmdline 含 `backend.app:app` 且 cwd 等于本安装 workdir）+ 回归测试。
+- **验证**：后端 **670 passed / 5 skipped**（基线 595）、前端 **96 passed**（基线 73）+ `vue-tsc`/build、
+  桌面壳 **62 passed**（基线 43）、`ruff` 全绿；token 实机冒烟（无 token 写请求 403、带头/带 cookie 200）。
+- **仍未做**：资产 checksum 校验；`timbre` 任务表无上限；`ids.py` 的 uuid 兜底 docstring 与实现不符；
+  知识图谱未重建（本轮 4 个子 agent 均确认 `.code-review-graph/graph.db` 不存在）。
+- 发版：本轮只出 **一个**安装包（瘦壳，首启下载），版本见 `desktop/packaging/build/installer/`。
+
+---
+
+## 0r. 2026-12-01 混语句合成 LookupError：NLTK 英文标注器自动补齐
+
+- **现场**：安装版（desktop/r4sim）台词第 02 句带 `<en>…</en>` 混语标签，合成报
+  `LookupError: taggers/averaged_perceptron_tagger_eng not found`。根因：GPT-SoVITS
+  `text/english.py` 调 `nltk.pos_tag`，NLTK ≥3.9 需要该资源包，而引擎仓与安装形态
+  都不带；纯中文句不受影响（01 句成功、02 句失败与之吻合）。
+- **代码修复**：新增 `backend/infra/nltk_data.py`——`ensure()` 幂等补齐
+  `DATA_HOME/nltk_data/taggers/averaged_perceptron_tagger_eng`（数据根，卸载/升级不
+  触碰）并注册 `nltk.data.path`/`NLTK_DATA`；就位顺序 **已存在 → 安装包内置副本
+  （`assets/nltk/*.zip`，纯离线空白机即用）→ 网络下载兜底**（jsdelivr 优先、
+  raw.githubusercontent 回退——直连在本机网络不可达），带浏览器 UA（hf-mirror 同一
+  教训）；失败只告警不阻塞（离线行为与修复前一致）。接入点
+  `backend/engine/tts.py` `_ensure_locked` 在 import 引擎前调用。
+- **现场处置**：已直接把数据解到 `desktop/r4sim/app/runtime/nltk_data/taggers/`，
+  用 runtime python 实测 `pos_tag` 通过——用户无需重启后端，点「重试」即可；dev 形态
+  经 `ensure()` 真实下载验证通过（落到仓库根 `nltk_data/`，已加入 .gitignore）。
+- **验证**：新增 `backend/tests/test_nltk_data.py` 7 项（注册/已有跳过下载/真实解压/
+  失败静默/多源回退/内置副本离线/幂等）；后端全量 **676 passed / 5 skipped**、ruff 全绿；
+  dev 形态删除数据根缓存后实测内置副本离线补齐通过。
+- **遗留**：其他语言（日语 mecab 等）的数据包未做同款保障；打包产物未重出
+  （下个安装包自然带上修复）。
+
+### 0r 追加（同日）：异目录安装的分音挂死（ERes2NetV2 目录不存在）
+
+- **现场**：用户把 1.0.16 装到 `G:\手机脚本\XiangHua`，媒体「选择说话人」任务报
+  `ERes2NetV2 目录不存在：G:\手机脚本\XiangHua\app\GPT-SoVITS\GPT_SoVITS\eres2net`。
+  引擎根/ckpt 本身在数据根且都正确——根因是 `scripts/experiments/speaker_embedding.py`
+  把 `ERES2NET_DIR` 写死仓库布局（`REPO_ROOT/GPT-SoVITS/...`），安装形态
+  `REPO_ROOT`=`app\`，正好拼出错误路径；checkpoint 的解析早已参数化、架构目录没有。
+- **修复**：① `speaker_embedding.py` 新增 `eres2net_dir_for(checkpoint)`——架构目录
+  跟随 checkpoint 所在的 `GPT_SoVITS` 树（ckpt 布局固定
+  `GPT_SoVITS/pretrained_models/sv/*.ckpt`，parents[2] 即 `GPT_SoVITS`），安装/仓库
+  布局通吃；② `media_analysis._embed` 在 checkpoint 缺失（引擎未下完）时给可行动
+  中文报错，不再落回 dev 硬编码路径。新增
+  `backend/tests/test_speaker_embedding_paths.py` 3 项。
+- **现场处置**：两个安装（`G:\手机脚本\XiangHua`、r4sim）已直接贴入修复文件，
+  **重启应用**后重新分析即可；安装包随后重出（1.0.17）。
+
+### 0r 追加二（同日）：安装形态路径假设专项审计（"不该出现的错误"清剿）
+
+用户要求：模拟空白机使用也不许再出现此类错误。对全部 `REPO_ROOT`/相对路径/引擎
+根假设做了一轮系统清点，结论分两半——
+
+**已确认安全（不再动）**：`path_guard`（仓库根+数据根双白名单）、
+`scan_gpt_sovits_roots`/`resolve_default_environment_root`（双根扫描+数据根兜底）、
+`reference_prompt.default_asr_dir`（跟随配置引擎根）、`run_whisper._models_base`
+与 `_sensevoice_snapshot`（跟随 XIANGHUA_HOME）、ffmpeg（launcher.cs 注
+XIANGHUA_HOME + bin_dir 挂 PATH）、训练链路（全部 step cwd=引擎根、相对路径
+引擎内解析、build_train_configs 显式 --root）、frontend/assets/patches/scripts/tools
+随 app 打包、`app.py` frontend_dist、voice_assets/voice_selection assets。
+
+**本轮修掉的三处（同一类：请求路径内隐式 GB 级联网下载）**：
+- `whisper_cache.load_whisper`：本地无模型时不再静默回落联网拉 2.9GB（会卡死
+  媒体入库/读回请求），改为可行动中文报错；`XIANGHUA_ALLOW_MODEL_DOWNLOAD=1`
+  才允许联网兜底。
+- `five_language_verify.LanguageIdentifier`：SenseVoice 缺失时同样拒绝隐式联网
+  （0.9GB，挂在合成读回判定的 try 块里，会卡死或静默停用 take 选择），报错
+  指引导页；重依赖 import 移到模型定位之后（报错先行，测试无需 torch）。
+- `asr_readback.DEFAULT_ASR_DIR`：裸相对路径改为跟随 XIANGHUA_HOME（dev CLI 兜底）。
+
+新增 `backend/tests/test_offline_model_guards.py` 5 项；后端全量
+**685 passed / 5 skipped**、ruff 全绿；两处现场安装已贴入修复文件；安装包重出
+（1.0.18）。
+
+### 0r 追加三（同日）：首句等待 + 新建声音文案（用户提问卡选型）
+
+- **用户反馈**：① 首次点「生成」到第一句出声很久、打开应用到能合成整体慢；
+  ② 「新建声音」三入口文案误导（不知道训练在哪一步、两个上传入口差在哪）；
+  ③ 顺带发现任务面板 `GPU 占用中：[object Object]`（holder 是对象被直接插值）。
+- **慢的真实构成**：引擎预热（28s）已后台化、且 warmup 失败按文件缺失正确报
+  idle——真正的坑是**读回判定（SenseVoiceSmall 0.9GB）懒加载**挂在用户第一次
+  点生成的那一刻。选型：**方案二=全链预热 + 等待可视化**。
+- **实现**：`SynthesisBackend(prewarm_extra=…)` 引擎就绪后调用附加预热（core 注入
+  `_prewarm_readback`：GPU 租约内 `READBACK_JUDGE.prewarm()`）；`_ReadbackJudge`
+  新增 `prewarm()`（已就绪短路/失败只记 reason/尊重 300s 重试窗口，绝不抛出、
+  绝不拖垮引擎就绪状态）；`GET /synthesis/readiness` 新增 `judge` 字段，就绪但
+  判定不可用时把原因写进 message（不再静默降级）；`TaskCenter.gpuLine` 按对象
+  取 `label/kind/job_id` 渲染（修 `[object Object]`）。
+- **文案（页面卡与弹窗两处统一）**：入口一改「一段录音 · 免训练即用」（10 秒
+  以上就行 → 立即可合成 → 想更像随时补训练）；入口二改「多人录音 · 进工坊
+  训练」（自动分清谁在何时说话 → 校对 → 训练数十分钟 → 专属声线）；入口三
+  说明改为「训练完成后自动扫描启用；暂不支持从外部手动导入」。标注 快/慢但更像。
+- **验证**：新增 `test_full_chain_prewarm.py` 6 项 + `test_engine_warmup.py`
+  预热钩子 3 项；后端 **696 passed / 5 skipped**、前端 **96 passed**、`vue-tsc`
+  与 build 通过；两处现场安装已贴入（代码 + dist）；安装包重出（1.0.19）。
+- **效果预期**：打开应用 ~30-40s 后全链就绪（界面显示「引擎预热中」），
+  点生成 3-8 秒出声；GPU 占用者显示为可读任务名。
+
+---
+
+## 0s. 2026-12-01 卸载选型清理（用户反馈落地）
+
+- **触发**：用户卸载 1.0.16 只见「已成功移除」弹窗，反馈卸载时应给出引擎/数据等清理勾选项。
+- **实现**（`desktop/packaging/installer.iss` 新增 `[Code]` 段）：`InitializeUninstall` 弹自绘
+  勾选窗（`CreateCustomForm`/`TSetupForm`，本版 Inno 无卸载向导页 API）。三项：
+  ☑ 引擎与模型（默认勾，仅当引擎目录存在；GPT-SoVITS 引擎与底模、Whisper/SenseVoice
+  在 `.guangpu_webui\models`、`downloads`、`nltk_data`）/ ☐ 我的声音数据（不可恢复：
+  custom_data 训练录音、GPT_weights*/SoVITS_weights* 自训权重、声线卡、参考音、词典、
+  train_*）/ ☐ 配置与输出（config/history/bak/downloads.json/provenance.key/jobs/output）。
+  数据根从 `{app}\xianghua.conf` 的 `home=` 解析（`%LOCALAPPDATA%`/`%APPDATA%` 手工映射、
+  相对路径按 {app}、空值回落 `{localappdata}\XiangHua`）。安全边界：全部删除前校验目标
+  位于数据根之下；勾选窗取消 = 取消卸载；静默卸载（/S）或数据根不存在 = 不弹窗不额外删
+  （与旧版行为一致）；勾选窗上有「数据根/引擎指到别处则不触碰」提示。
+- **三轮真机 e2e（真实安装+真实卸载，用户手点，全部通过）**：round1 默认勾引擎 =
+  引擎代码/底模/weight.json/TEMP/whisper 模型/nltk/缓存全删，自训权重、custom_data、
+  声线卡、参考音、config/history/output 一字未动；round2 三项全勾 = 全删 + `{app}`、
+  卸载注册表项随 Inno 清除。测试基建：`/DTestAppId` 给测试实例独立 AppId（防覆盖真机
+  注册表项）；**重装会覆盖 conf 的 `home=`，测试必须重装后重写 conf**（差点指向真数据根，
+  幸有安全门兜底）。
+- **修掉三个真 bug（都对真用户会炸）**：① `DirExists` 对文件返回 False → 文件项
+  （config.json/train_state.json 等）误走目录删除守卫直接跳过，改 `DelWebuiFile`/
+  `SafeDeleteFile`；② **释放后访问**：勾选窗 `Form.Free()` 连带销毁 Chk* 控件，卸载阶段
+  读 `ChkEngine.Checked` 必弹 Error 中止卸载——改为窗体存活期内快照 `CleanEngine/`
+  `CleanVoice/CleanConfig` 布尔量；③ 本版 Inno `DelTree(dir, False, False, True)` **不删
+  根目录**（连空目录也不删，探针实证）→ `RemoveIfEmpty` 改用 `RemoveDir`（只删空目录、
+  非空安全失败）。另：UIA 下 TSetupForm 控件均为 Pane（无 Invoke/Focus 模式），自动化
+  点击只能走坐标且易被前台窗口抢焦点——人工点击 + 事后磁盘断言最可靠。
+- **遗留**：引擎根若被用户改到数据根之外，不会被本卸载器触碰（勾选窗已提示）；正式
+  安装包未重出（下次构建自然带上）；本版 Inno 卸载器无官方向导页 API，勾选窗为自绘
+  模态框。
+- **视觉定稿（同日，用户逐轮确认）**：跟随「浅色纸面」设计令牌（`frontend/src/styles/tokens.css`
+  → TColor BGR：纸面 $F6F9FA、墨三级 $171819/$4E5457/$7F878B、警示 err $363B9A、分隔线
+  $DBE2E4），`Form.Color`/`Font.Color` 实测生效（像素采样核验）。最终版式：**纯纸面无卡片**
+  ——勾选组直接排布、组间用 1px TPanel 发丝线（Inno 无彩色分隔线原语，TPanel 是唯一可控
+  方案），标题 10pt、描述/注 9pt、红色警示只在「我的声音数据」说明行，文案极简。
+  **排版实测**：10pt 雅黑每行实际占 ≈ ScaleY(22)（不是 15）——首轮按 15 算导致 Head 文案
+  被卡片叠住（用户抓到「文案叠加 + 白色框」）；白卡视觉被判为噪声后整个移除。
 
 ---
 
@@ -532,3 +797,65 @@
 
 **验证**：前端 tsc 0 错误 + 58/58；后端本轮相关 23+14+8 项测试全过、ruff 全绿；训练产物与端到端合成均已核验。未提交、未推送。
 
+
+---
+
+## 0t. 2026-12-07 文档体系重建 + 8 条交互缺陷修复（提交前整理）
+
+**体检基线（本轮起点也是终点）**：后端 **698 passed / 5 skipped**（+44 subtests）、`ruff` 全绿；
+前端 **101 passed / 16 files**、`vue-tsc` 0 错误、`vite build` 通过；桌面壳 **68 passed**。
+
+**文档重建**
+- `README.md` 整体重写：用户路径在前（安装包 → 首启下载 → 三个目的地 → 能力表 → 手册 → FAQ），
+  开发者在后（构建安装包、测试与 CI 表、架构三层硬规矩、目录、API、环境变量三组表、验收口径）。
+  数字全部按实测刷新：82 条路由 / 134 个 py 模块 ~3.0 万行 / 51 个前端源文件 ~8.6 千行。
+- 新增 `docs/USER_MANUAL.md`：14 章图文手册（安装/首启/界面地图/三条建档路径/台词与合成/检查器/
+  声音库/记录/设置/任务与命令面板/快捷键/排错对照表/数据隐私/名词表），配图 12 张在 `docs/images/`。
+- 截图做法（可复现，脚本在 `TEMP/shots/`，被 gitignore）：① 首启引导页两张复用 12-01 实机截图
+  （该页版式未变）；② 其余用**隔离数据根**（`TEMP/shots/home/.guangpu_webui`：config/history/
+  voice_cards/jobs 复制，models 用 junction）+ 零依赖 CDP 驱动 Edge 无头实拍；③ `生成中/已生成`
+  两张用真实引擎真实合成（GPU 空闲窗口内完成，约 1 分钟）。截图前用 `sanitize.py` 把示例数据脱敏：
+  声线卡 → 「示例声线 A/B」、底模 → 官方清晰优先预设、实验名 → sample01，避免把未授权角色声名写进仓库文档。
+- 口径统一：`USAGE_GUIDE` 转为命令行/开发向并指向手册；`WEBUI_GUIDE` 更新设置入口、命令面板打开方式、
+  记录页表头与测试数；`assets/nltk/README.md` 记录随包 NLTK 资源的来源/许可/更新方式。
+
+**desktop 入库边界（提交前必须）**
+- `.gitignore` 新增桌面封装规则：只提交 `desktop/shell/{shell,bootstrap_*,build_wheelhouse}.py` + `tests/`、
+  `desktop/packaging/{build,build_installer,sign}.ps1|installer.iss|launcher.cs|assets/`、
+  `desktop/preview/`；忽略 `r4sim/`(22.3GB)、`packaging/build/`(590MB)、
+  `shell/wheelhouse/`(64MB)、`shell/shots/`、`ms_engine_repo/`(嵌套 git)、`stage_dl/`、`engine_payload_tmp/`、
+  `*.log` / `*.jsonl` / `dep_scan_result.txt`、`xianghua.conf`(机器相关)。
+- **2026-12-08 用户收紧边界（"design/ 这种就不应该提交"）**：一次性现场驱动脚本
+  （`desktop/shell/r4_*`、`ux_drive*.py`、`spike_*.py`、`e2e_*.py`、`probe_*.py`、`observe_poll.py`、
+  `verify_*.py`、`shot_new_wizard.py`、`engine_dep_scan.py`）、个人一次性发布说明
+  `desktop/packaging/upload_engine_modelscope.ps1`、退役旧壳 `desktop/legacy/` 一律不入库（本机保留）；
+  `design/`（静态探索稿）与 `downloads/`（运行时下载目录）也加进 `.gitignore`。
+  文档中对 `design/D-focus.html`、`desktop/legacy/` 的引用已同步改为"源文件不入库"的说法
+  （源码注释里的设计稿出处保留，不影响构建）。
+- 最终入库：**130 文件 / 4.9MB**（代码 108 + 文档配图 22）；`git add -A` 曾达 6.0GB / 34775 文件。
+- 顺手修 `desktop/shell/build_wheelhouse.py` 的硬编码 `G:\Clone-youself\...`（改按 `__file__` 推导，
+  构建脚本可移植）。
+
+**本轮修掉的 8 条（用户要求全修，均带测试或运行时冒烟）**
+1. **⌘K 唤起命令面板并未实现**（界面键帽与 title 都承诺了）：`App.vue` 新增全局 keydown，
+   `event.defaultPrevented` 守卫避免与 CommandPalette 内部的关闭监听打架；运行时冒烟
+   `TEMP/shots/smoke_keys.mjs` 实测「关 → 开 → 关」通过。
+2. **草稿「清除」不落盘**：`WorkbenchView.clearDrafts()` 连 `draftsStore.clear()` 一起清。
+3. **工作坊失败态标题仍写「训练进行中」**：`WorkshopView.trainHeading` 随 `train.status` 变
+   （训练失败/训练完成/训练进行中）。
+4. **任务中心「正在运行 · N」把排队算进去**：改为 `运行中 x · 排队 y`（排队为 0 时只显示运行中）；
+   新增 `components/TaskCenter.test.ts` 3 项钉住口径。
+5. **记录页「时长」列恒为 —**：后端 `pipeline/synthesis.py` 把产物秒数写进 history 条目
+   （`duration`，3 位小数；旧条目无该字段 → 前端仍显示「—」），前端 `lib/format.ts:formatDuration`
+   + `format.test.ts` 2 项；`HistoryEntry.duration` 类型补齐。
+6. **向导第 4 步没有退路**：`VoiceWizardView` 第 4 步新增「← 返回质检」（`confirmed=false` 回第 3 步）。
+7. **音色转换两条显存提示已定义却从未渲染**：`VoicesView` 工具面板补 `TIMBRE_VRAM_CONFLICT_NOTE`
+   与 `TIMBRE_AUTO_RELEASE_NOTE`（+ 小字样式）。
+8. **文案不统一**：参考音缺失徽标统一为「参考音缺失」（工作台/检查器/声音库）、
+   副文案统一「去声音库建档」、保存失败统一用「·」分隔、顶栏引擎 title 去掉硬编码 `v2Pro`。
+
+**验证**：后端 698/5（含新增 `test_history_duration.py` 2 项）、ruff 全绿；前端 101（新增 format 2 + TaskCenter 3）、
+`vue-tsc` 与 `vite build` 通过；桌面壳 68；Ctrl+K 运行时冒烟通过；文档 40 条相对链接全部可解析。
+
+**遗留**：旧历史条目时长仍显示「—」（不为补列去 ffprobe 整份历史）；音色转换能力仍停用（第三方目录未分发）；
+`desktop/shell` 下 e2e 驱动脚本仍含本机绝对路径。**本轮未提交、未推送**（按约定由用户自行提交）。

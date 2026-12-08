@@ -64,6 +64,8 @@ Authorization: Bearer <api_key>
 
 多租户模式下按 Key 计量字符数、限制日请求配额与每分钟速率；Key 只存 SHA-256 哈希。按 scope 细粒度限权（`voices:read` / `jobs:write` / `licenses:read` …）尚未实现，规划见 `docs/B2B_VOICE_API_STRATEGY.md`。
 
+**桌面版的本机 token（2026-12 新增，`XIANGHUA_API_TOKEN`）**：安装版壳每次启动生成一个随机 token，注入后端子进程并让 WebView 首次以 `GET /?t=<token>` 打开；后端据此种一个 `HttpOnly; SameSite=Strict` 的 `t` cookie。启用时 `/api` 与 `/v1` 的**非 GET/HEAD/OPTIONS** 请求需要满足其一：① 带 `Origin` 且 `Sec-Fetch-Site: same-origin`（自家 WebView/浏览器）；② 带 `X-XiangHua-Token: <token>` 头；③ 带上该 cookie。否则 `403 API_TOKEN_REQUIRED`。**该环境变量未设置时（仓库开发形态、纯浏览器、CI）完全不启用**，行为与之前一致。若你有脚本直连本机 `/api`，请在桌面安装形态下带 `X-XiangHua-Token` 头，或改为调用引导页暴露的 token。
+
 ---
 
 ## 4. 错误模型
@@ -79,13 +81,19 @@ Authorization: Bearer <api_key>
 
 | HTTP | code | 典型场景 |
 |---:|---|---|
-| 400 | `BAD_REQUEST` | 参数不合法 |
+| 400 | `BAD_REQUEST` | 参数不合法；`POST /synthesis` 在没有可用参考音时也走这里 |
 | 400 | `MEDIA_INGEST_FAILED` | 媒体上传/分析失败（消息可直接展示给用户） |
+| 403 | `API_TOKEN_REQUIRED` | 桌面版启用了本机 token，写请求既无同源来源也无 token |
 | 404 | `NOT_FOUND` | 会话/任务/数据集不存在 |
-| 409 | `GPU_BUSY` | 另一个任务占用 GPU 超时 |
-| 409 | `CONFLICT` | 任务不可取消等状态冲突 |
+| 409 | `GPU_BUSY` | 同步型重任务（媒体分析/音色转换等）等待 GPU 超时 |
+| 409 | `CONFLICT` | 状态冲突（任务不可取消、未完成不能做某操作等） |
+| 409 | `RETENTION_REFERENCE_UNAVAILABLE` | 清理前引用清单（history/downloads）读不到，拒绝删除 |
 | 422 | —— | 请求体校验失败，保持 FastAPI 默认结构（`detail` 为数组） |
 | 500 | `INTERNAL_ERROR` | 未预期异常 |
+| 503 | `CONFIG_UNAVAILABLE` | 配置文件被占用/读不到，拒绝保存以免覆盖用户配置 |
+| 503 | `API_KEY_REGISTRY_UNAVAILABLE` | 多租户 Key 注册表读不到，认证无法判定 |
+
+`POST /v1/synthesis` 是异步接口：GPU 被别的任务占用时它会**先接受任务**，争用超时体现在任务终态（`failed` + 可读的 GPU 占用说明），不会在提交时返回 `GPU_BUSY`；需要提交即失败语义的调用方请轮询 `GET /v1/jobs/{job_id}`。
 
 WebUI 只读 `detail`，所以加 `code` 不影响旧前端。
 
@@ -100,9 +108,13 @@ WebUI 只读 `detail`，所以加 `code` 不影响旧前端。
 | 轮询 | `GET /v1/synthesis/status/{job_id}`、`GET /v1/jobs/{job_id}` |
 | SSE | `GET /v1/synthesis/events/{job_id}` |
 | 统一视图 | `GET /v1/jobs`（聚合合成/建档/音色/训练/媒体五类任务） |
-| 取消 | `POST /v1/jobs/{job_id}/cancel`（目前仅训练支持，其余 409） |
+| 取消 | `POST /v1/jobs/{job_id}/cancel`（合成 / 对话 / 音色 / 训练 / 媒体分析；仅 `voice_prepare` 返回 409 不支持） |
 
-任务状态统一为 `queued / running / done / failed / cancelled / unknown`。
+任务状态统一为 `queued / running / done / failed / cancelled / unknown`。源端自己的词表会在聚合层归一：
+
+- 媒体会话的 `uploading`（转码中）归为 `running`，`stage` 文案为「正在转码」；`idle`（等待上传）不列出，不会伪装成「排队中」；
+- 训练步骤除 `pending/running/done/fail` 外新增 `cancelled`；
+- **终态由 `completed/total` 决定**：`total>0 且 completed==0` 一律 `failed`（合成、对话都是），部分失败保持 `done` 但标题/message 带失败句数。
 
 ---
 
@@ -144,6 +156,8 @@ WebUI 只读 `detail`，所以加 `code` 不影响旧前端。
 | POST | `/v1/reference-audio/inspect` |
 | GET | `/v1/reference-audio/prompt?path=...` |
 
+行为要点：`POST /api/reference-audio`（`/v1` 同一处理器）**只建档，不修改合成配置**；切换参考音需显式 `PUT /api/config`（WebUI 向导/设置页即此流程）。
+
 ### 6.3a 声线卡（版本化 VoiceCard / StylePack 契约）
 
 | 方法 | 路径 |
@@ -154,6 +168,7 @@ WebUI 只读 `detail`，所以加 `code` 不影响旧前端。
 | PATCH | `/v1/voice-cards/{voice_id}` （display_name / status=active|retired / license_id / consent_id / active_version） |
 | POST | `/v1/voice-cards/{voice_id}/versions` （追加不可变版本并设为当前） |
 | POST | `/v1/voice-cards/{voice_id}/activate` （把当前版本写回合成配置） |
+| POST | `/v1/voice-cards/current/reset` （解绑当前声线卡：清 `voice_card_id` / `voice_card_version` / `style_id`，幂等，返回 `{message, config}`） |
 
 行为要点：
 
@@ -174,6 +189,11 @@ WebUI 只读 `detail`，所以加 `code` 不影响旧前端。
 | GET | `/v1/synthesis/readiness` |
 | POST | `/v1/synthesis/readiness/retry` |
 | POST | `/v1/engine/pronunciation-patch` |
+| POST | `/v1/batch/export` （整集导出：SRT + 拼接音轨；任务终态为 `done/failed/cancelled` 且**至少一句有成功输出**即可导出，无成功输出 400，运行中 409） |
+
+`POST /v1/synthesis` 在入队前校验参考音：`ref_audio` 为空或文件不存在 → `400`「还没有可用参考音，请先在声音库建档再生成。」，不会创建任务（此前是接受任务后逐行失败）。
+
+对话编排（`POST /v1/dialogue/synthesis`、`POST /v1/dialogue/export`、`GET /v1/dialogue/status/{id}`）与整集导出同一门槛：全句失败报 `failed`，取消/部分失败仍可导出已成功部分。
 
 ### 6.5 音色转换
 
@@ -218,6 +238,14 @@ WebUI 只读 `detail`，所以加 `code` 不影响旧前端。
 | POST | `/v1/training/stop` |
 | GET | `/v1/training/log` |
 | POST | `/v1/training/models/select` |
+
+行为要点（2026-12）：
+
+- `POST /v1/training/stop` 在等 GPU 租约、命令间隙都能生效，结果为 `cancelled`（不再记成 `failed`）；
+- 切片/识别的进度按命令条数给台阶（特征提取 4 条 → 0/25/50/75/100），不再恒 0%；
+- `POST /v1/training/slice` 重名录音不再覆盖：实际落盘名在响应 `filename` 里；
+- `POST /v1/training/transcript/skip` 若已有 `sliced_corrected.list`，先备份为 `.bak-<ts>` 再写入，message 带备份名；
+- 后端重启后，落盘为 `running` 但没有活进程的步骤会被标为 `fail`（note「服务重启，任务中断。」），不再永久卡在进行中。
 
 ### 6.8 媒体采集
 
